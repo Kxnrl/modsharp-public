@@ -108,12 +108,17 @@ tl::expected<Allocation, Allocator::Error> Allocator::internal_allocate_near(
 
             const auto address = node->start;
 
-            // Close enough?
-            if (!in_range(address, desired_addresses, max_distance)) {
+            // Close enough? Both ends are checked, since the trampoline's code at either end can use a rel32 to reach
+            // the desired addresses.
+            if (!in_range(address, desired_addresses, max_distance) ||
+                !in_range(address + aligned_size, desired_addresses, max_distance)) {
                 continue;
             }
 
             node->start += aligned_size;
+
+            // A trap left for older code here (e.g. a freed trampoline) would move threads running the new code.
+            forget_traps(address, aligned_size);
 
             return Allocation{shared_from_this(), address, size};
         }
@@ -121,21 +126,24 @@ tl::expected<Allocation, Allocator::Error> Allocator::internal_allocate_near(
 
     // If we didn't find a free block, we need to allocate a new one.
     auto allocation_size = align_up(aligned_size, system_info().allocation_granularity);
-    auto allocation_address = allocate_nearby_memory(desired_addresses, allocation_size, max_distance);
+    auto allocation_address = allocate_nearby_memory(desired_addresses, allocation_size, aligned_size, max_distance);
 
-    if (!allocation_address) {
+    if (!allocation_address.has_value()) {
         return tl::unexpected{allocation_address.error()};
     }
 
     auto& allocation = m_memory.emplace_back(new Memory);
 
-    allocation->address = *allocation_address;
+    allocation->address = allocation_address.value();
     allocation->size = allocation_size;
     allocation->freelist = std::make_unique<FreeNode>();
-    allocation->freelist->start = *allocation_address + aligned_size;
-    allocation->freelist->end = *allocation_address + allocation_size;
+    allocation->freelist->start = allocation_address.value() + aligned_size;
+    allocation->freelist->end = allocation_address.value() + allocation_size;
 
-    return Allocation{shared_from_this(), *allocation_address, size};
+    // Same here: the memory can be at an address that held other code before.
+    forget_traps(allocation_address.value(), aligned_size);
+
+    return Allocation{shared_from_this(), allocation_address.value(), size};
 }
 
 void Allocator::internal_free(uint8_t* address, size_t size) {
@@ -143,7 +151,7 @@ void Allocator::internal_free(uint8_t* address, size_t size) {
     size = align_up(size, 2);
 
     for (const auto& allocation : m_memory) {
-        if (allocation->address > address || allocation->address + allocation->size < address) {
+        if (address < allocation->address || address >= allocation->address + allocation->size) {
             continue;
         }
 
@@ -177,7 +185,8 @@ void Allocator::internal_free(uint8_t* address, size_t size) {
 
 void Allocator::combine_adjacent_freenodes(Memory& memory) {
     for (auto prev = memory.freelist.get(), node = prev; node != nullptr; node = node->next.get()) {
-        if (prev->end == node->start) {
+        // `prev` starts out as `node`, and an empty node's end is its own start, so it would be merged with itself.
+        if (prev != node && prev->end == node->start) {
             prev->end = node->end;
             prev->next.swap(node->next);
             node->next.reset();
@@ -189,25 +198,22 @@ void Allocator::combine_adjacent_freenodes(Memory& memory) {
 }
 
 tl::expected<uint8_t*, Allocator::Error> Allocator::allocate_nearby_memory(
-    const std::vector<uint8_t*>& desired_addresses, size_t size, size_t max_distance) {
+    const std::vector<uint8_t*>& desired_addresses, size_t size, size_t used_size, size_t max_distance) {
     if (desired_addresses.empty()) {
-        if (auto result = vm_allocate(nullptr, size, VM_ACCESS_RWX)) {
+        if (auto result = vm_allocate(nullptr, size, VM_ACCESS_RWX); result.has_value()) {
             return result.value();
         }
 
         return tl::unexpected{Error::BAD_VIRTUAL_ALLOC};
     }
 
-    auto attempt_allocation = [&](uint8_t* p) -> uint8_t* {
-        if (!in_range(p, desired_addresses, max_distance)) {
-            return nullptr;
+    auto attempt_allocation = [&](uint8_t* p) -> tl::expected<uint8_t*, OsError> {
+        if (!in_range(p, desired_addresses, max_distance) ||
+            !in_range(p + used_size, desired_addresses, max_distance)) {
+            return tl::unexpected{OsError::ADDRESS_NOT_AVAILABLE};
         }
 
-        if (auto result = vm_allocate(p, size, VM_ACCESS_RWX)) {
-            return result.value();
-        }
-
-        return nullptr;
+        return vm_allocate(p, size, VM_ACCESS_RWX);
     };
 
     auto si = system_info();
@@ -226,44 +232,97 @@ tl::expected<uint8_t*, Allocator::Error> Allocator::allocate_nearby_memory(
     search_start = std::max(search_start, si.min_address);
     search_end = std::min(search_end, si.max_address);
     desired_address = align_up(desired_address, si.allocation_granularity);
+
+    // The highest start whose first `used_size` bytes end in range of every desired address. Nothing above it can be
+    // used, so neither search looks there.
+    auto highest_end = std::numeric_limits<uintptr_t>::max();
+
+    for (auto* address : desired_addresses) {
+        const auto value = reinterpret_cast<uintptr_t>(address);
+        highest_end = std::min(highest_end, max_distance > std::numeric_limits<uintptr_t>::max() - value
+                                                ? std::numeric_limits<uintptr_t>::max()
+                                                : value + max_distance);
+    }
+
+    if (highest_end < used_size) {
+        return tl::unexpected{Error::NO_MEMORY_IN_RANGE};
+    }
+
+    auto* highest_start = align_down(reinterpret_cast<uint8_t*>(highest_end - used_size), si.allocation_granularity);
     VmBasicInfo mbi{};
 
-    // Search backwards from the desired_address.
-    for (auto p = desired_address; p > search_start && in_range(p, desired_addresses, max_distance);
-        p = align_down(mbi.address - 1, si.allocation_granularity)) {
+    // Search backwards from the desired_address. `search_start` itself can be the only start that fits.
+    for (auto p = std::min(desired_address, highest_start);
+        p >= search_start && in_range(p, desired_addresses, max_distance);) {
         auto result = vm_query(p);
 
-        if (!result) {
+        if (!result.has_value()) {
             break;
         }
 
         mbi = result.value();
 
-        if (!mbi.is_free) {
-            continue;
+        if (mbi.is_free) {
+            if (mbi.size < size) {
+                // `mbi.size` runs from `p` to the end of the free region. Try the highest start whose block ends there
+                // next. If that's below the region, the query there lands on what comes before it.
+                auto* region_end = p + mbi.size;
+
+                if (static_cast<size_t>(region_end - search_start) < size) {
+                    break;
+                }
+
+                p = align_down(region_end - size, si.allocation_granularity);
+                continue;
+            }
+
+            const auto allocation_address = attempt_allocation(p);
+
+            if (allocation_address.has_value()) {
+                return allocation_address.value();
+            }
+
+            // The OS refused the memory itself (e.g. SELinux blocks RWX), so no other address would work either.
+            if (allocation_address.error() != OsError::ADDRESS_NOT_AVAILABLE) {
+                return tl::unexpected{Error::BAD_VIRTUAL_ALLOC};
+            }
         }
 
-        if (auto allocation_address = attempt_allocation(p); allocation_address != nullptr) {
-            return allocation_address;
-        }
+        p = align_down(mbi.address - 1, si.allocation_granularity);
     }
 
     // Search forwards from the desired_address.
-    for (auto p = desired_address; p < search_end && in_range(p, desired_addresses, max_distance); p += mbi.size) {
+    for (auto p = desired_address; p < search_end && p <= highest_start && in_range(p, desired_addresses, max_distance);
+        p += align_up(mbi.size, si.allocation_granularity)) {
         auto result = vm_query(p);
 
-        if (!result) {
+        if (!result.has_value()) {
             break;
         }
 
         mbi = result.value();
 
-        if (!mbi.is_free) {
+        if (!mbi.is_free || mbi.size < size) {
             continue;
         }
 
-        if (auto allocation_address = attempt_allocation(p); allocation_address != nullptr) {
-            return allocation_address;
+        // A free region can start anywhere on a page boundary, but allocations start on the allocation
+        // granularity: try the first such address inside the region.
+        auto candidate = align_up(p, si.allocation_granularity);
+
+        if (candidate < p || static_cast<size_t>(candidate - p) >= mbi.size ||
+            static_cast<size_t>(p + mbi.size - candidate) < size) {
+            continue;
+        }
+
+        const auto allocation_address = attempt_allocation(candidate);
+
+        if (allocation_address.has_value()) {
+            return allocation_address.value();
+        }
+
+        if (allocation_address.error() != OsError::ADDRESS_NOT_AVAILABLE) {
+            return tl::unexpected{Error::BAD_VIRTUAL_ALLOC};
         }
     }
 
@@ -278,7 +337,7 @@ bool Allocator::in_range(uint8_t* address, const std::vector<uint8_t*>& desired_
 }
 
 Allocator::Memory::~Memory() {
-    vm_free(address);
+    vm_free(address, size);
 }
 } // namespace safetyhook
 
@@ -289,24 +348,24 @@ Allocator::Memory::~Memory() {
 
 namespace safetyhook {
 InlineHook create_inline(void* target, void* destination, InlineHook::Flags flags) {
-    if (auto hook = InlineHook::create(target, destination, flags)) {
-        return std::move(*hook);
+    if (auto hook = InlineHook::create(target, destination, flags); hook.has_value()) {
+        return std::move(hook.value());
     } else {
         return {};
     }
 }
 
 MidHook create_mid(void* target, MidHookFn destination, MidHook::Flags flags) {
-    if (auto hook = MidHook::create(target, destination, flags)) {
-        return std::move(*hook);
+    if (auto hook = MidHook::create(target, destination, flags); hook.has_value()) {
+        return std::move(hook.value());
     } else {
         return {};
     }
 }
 
 VmtHook create_vmt(void* object) {
-    if (auto hook = VmtHook::create(object)) {
-        return std::move(*hook);
+    if (auto hook = VmtHook::create(object); hook.has_value()) {
+        return std::move(hook.value());
     } else {
         return {};
     }
@@ -317,7 +376,11 @@ VmtHook create_vmt(void* object) {
 // Source file: inline_hook.cpp
 //
 
+#include <algorithm>
+#include <cassert>
 #include <iterator>
+#include <map>
+#include <mutex>
 #include <optional>
 
 #if __has_include("Zydis/Zydis.h")
@@ -335,6 +398,17 @@ namespace safetyhook {
 #pragma pack(push, 1)
 struct JmpE9 {
     uint8_t opcode{0xE9};
+    uint32_t offset{0};
+};
+
+struct JmpEB {
+    uint8_t opcode{0xEB};
+    int8_t offset{0};
+};
+
+struct Jcc0F8x {
+    uint8_t opcode0{0x0F};
+    uint8_t opcode1{0x80};
     uint32_t offset{0};
 };
 
@@ -359,6 +433,11 @@ struct TrampolineEpilogueFF {
 struct TrampolineEpilogueE9 {
     JmpE9 jmp_to_original{};
     JmpE9 jmp_to_destination{};
+};
+
+struct PushImm32 {
+    uint8_t opcode{0x68};
+    uint32_t value{0};
 };
 #endif
 #pragma pack(pop)
@@ -412,6 +491,29 @@ constexpr auto make_jmp_e9(uint8_t* src, uint8_t* dst) {
     return {};
 }
 
+// A hook that's stacked on another one has a copy of its patch, so its trampoline jumps to the entry of the hook below:
+// the jump to the destination at the end of that hook's trampoline. To take the hook below out, its entry is pointed at
+// its own copy of the original code, and its trampoline is kept until no hook is stacked on it.
+namespace {
+struct Stack {
+    size_t hooks{};       // How many hooks are stacked on the entry.
+    InlineHook removed{}; // The hook the entry belongs to, once it's removed.
+};
+
+// Nothing is allocated or freed while the mutex is held: the allocator can be hooked too, and disabling that hook waits
+// for the mutex.
+struct Stacks {
+    std::mutex mutex{};
+    std::map<uint8_t*, Stack> by_entry{};
+};
+
+// Leaked, since hooks can be destroyed after static variables are.
+Stacks& stacks() {
+    static auto* stacks = new Stacks{};
+    return *stacks;
+}
+} // namespace
+
 static bool decode(ZydisDecodedInstruction* ix, uint8_t* ip) {
     ZydisDecoder decoder{};
     ZyanStatus status;
@@ -429,41 +531,32 @@ static bool decode(ZydisDecodedInstruction* ix, uint8_t* ip) {
     return ZYAN_SUCCESS(ZydisDecoderDecodeInstruction(&decoder, nullptr, ip, 15, ix));
 }
 
+// The size of an instruction once it's copied into the trampoline, where short branches and x86 calls get longer.
+static size_t relocated_length(const ZydisDecodedInstruction& ix) {
 #if SAFETYHOOK_ARCH_X86_32
-static std::optional<uint8_t> x86_get_pc_thunk_register(uint8_t* ip, const ZydisDecodedInstruction& ix) {
-    if (ix.mnemonic != ZYDIS_MNEMONIC_CALL || ix.raw.imm[0].size != 32) {
-        return std::nullopt;
+    // `push imm32; jmp rel32`. See `e9_hook`.
+    if (ix.meta.category == ZYDIS_CATEGORY_CALL && (ix.attributes & ZYDIS_ATTRIB_IS_RELATIVE) != 0) {
+        return sizeof(PushImm32) + sizeof(JmpE9);
     }
-
-    const auto* thunk_ip = ip + ix.length + static_cast<int32_t>(ix.raw.imm[0].value.s);
-    ZydisDecodedInstruction mov_ix{};
-    ZydisDecodedInstruction ret_ix{};
-
-    if (!decode(&mov_ix, const_cast<uint8_t*>(thunk_ip)) ||
-        !decode(&ret_ix, const_cast<uint8_t*>(thunk_ip + mov_ix.length))) {
-        return std::nullopt;
-    }
-
-    // GNU i386 PIC thunks have this body: mov r32, [esp]; ret.
-    if (mov_ix.mnemonic != ZYDIS_MNEMONIC_MOV || mov_ix.length != 3 || ret_ix.mnemonic != ZYDIS_MNEMONIC_RET ||
-        ret_ix.length != 1 || thunk_ip[0] != 0x8B || thunk_ip[2] != 0x24 || thunk_ip[mov_ix.length] != 0xC3) {
-        return std::nullopt;
-    }
-
-    const auto modrm = thunk_ip[1];
-
-    if ((modrm & 0xC7) != 0x04) {
-        return std::nullopt;
-    }
-
-    return (modrm >> 3) & 0x07;
-}
-
-static void emit_mov_r32_imm32(uint8_t* ip, uint8_t reg, uint8_t* value) {
-    *ip = static_cast<uint8_t>(0xB8 + reg);
-    store(ip + 1, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(value)));
-}
 #endif
+
+    if (ix.meta.branch_type != ZYDIS_BRANCH_TYPE_SHORT) {
+        return ix.length;
+    }
+
+    // `jmp rel32`
+    if (ix.meta.category == ZYDIS_CATEGORY_UNCOND_BR) {
+        return sizeof(JmpE9);
+    }
+
+    // `jcc rel32`
+    if ((ix.opcode & 0xF0) == 0x70) {
+        return sizeof(Jcc0F8x);
+    }
+
+    // `LOOP`/`LOOPE`/`LOOPNE`/`JCXZ`/`JECXZ`/`JRCXZ` keep their rel8 and go through a `jmp rel32`. See `e9_hook`.
+    return ix.length + sizeof(JmpEB) + sizeof(JmpE9);
+}
 
 tl::expected<InlineHook, InlineHook::Error> InlineHook::create(void* target, void* destination, Flags flags) {
     return create(Allocator::global(), target, destination, flags);
@@ -475,12 +568,12 @@ tl::expected<InlineHook, InlineHook::Error> InlineHook::create(
 
     if (const auto setup_result =
             hook.setup(allocator, reinterpret_cast<uint8_t*>(target), reinterpret_cast<uint8_t*>(destination));
-        !setup_result) {
+        !setup_result.has_value()) {
         return tl::unexpected{setup_result.error()};
     }
 
     if (!(flags & StartDisabled)) {
-        if (auto enable_result = hook.enable(); !enable_result) {
+        if (auto enable_result = hook.enable(); !enable_result.has_value()) {
             return tl::unexpected{enable_result.error()};
         }
     }
@@ -502,14 +595,20 @@ InlineHook& InlineHook::operator=(InlineHook&& other) noexcept {
         m_destination = other.m_destination;
         m_trampoline = std::move(other.m_trampoline);
         m_trampoline_size = other.m_trampoline_size;
+        m_ips_to_trampoline = std::move(other.m_ips_to_trampoline);
+        m_ips_to_original = std::move(other.m_ips_to_original);
         m_original_bytes = std::move(other.m_original_bytes);
         m_enabled = other.m_enabled;
+        m_bypassed = other.m_bypassed;
+        m_below = other.m_below;
         m_type = other.m_type;
 
         other.m_target = nullptr;
         other.m_destination = nullptr;
         other.m_trampoline_size = 0;
         other.m_enabled = false;
+        other.m_bypassed = false;
+        other.m_below = nullptr;
         other.m_type = Type::Unset;
     }
 
@@ -529,9 +628,9 @@ tl::expected<void, InlineHook::Error> InlineHook::setup(
     m_target = target;
     m_destination = destination;
 
-    if (auto e9_result = e9_hook(allocator); !e9_result) {
+    if (auto e9_result = e9_hook(allocator); !e9_result.has_value()) {
 #if SAFETYHOOK_ARCH_X86_64
-        if (auto ff_result = ff_hook(allocator); !ff_result) {
+        if (auto ff_result = ff_hook(allocator); !ff_result.has_value()) {
             return ff_result;
         }
 #elif SAFETYHOOK_ARCH_X86_32
@@ -539,14 +638,33 @@ tl::expected<void, InlineHook::Error> InlineHook::setup(
 #endif
     }
 
+    auto& [mutex, by_entry] = stacks(); // Always, so it's allocated before there's a hook.
+
+    if (JmpE9 jmp{}; m_original_bytes[0] == jmp.opcode) {
+        std::copy_n(m_original_bytes.data(), sizeof(jmp), reinterpret_cast<uint8_t*>(&jmp));
+        m_below = m_target + sizeof(jmp) + static_cast<int32_t>(jmp.offset);
+
+        std::map<uint8_t*, Stack> stack{};
+        stack.try_emplace(m_below);
+
+        std::scoped_lock lock{mutex};
+        by_entry.merge(stack);
+        ++by_entry.find(m_below)->second.hooks;
+    }
+
     return {};
 }
 
 tl::expected<void, InlineHook::Error> InlineHook::e9_hook(const std::shared_ptr<Allocator>& allocator) {
     m_original_bytes.clear();
-    m_trampoline_size = sizeof(TrampolineEpilogueE9);
+    m_trampoline_size = 0;
+    m_ips_to_trampoline.clear();
+    m_ips_to_original.clear();
 
+#if SAFETYHOOK_ARCH_X86_64
     std::vector<uint8_t*> desired_addresses{m_target};
+#endif
+    std::vector<std::pair<uint8_t*, size_t>> relocated_offsets{}; // Original instruction -> offset in the trampoline.
     ZydisDecodedInstruction ix{};
 
     for (auto ip = m_target; ip < m_target + sizeof(JmpE9); ip += ix.length) {
@@ -554,55 +672,77 @@ tl::expected<void, InlineHook::Error> InlineHook::e9_hook(const std::shared_ptr<
             return tl::unexpected{Error::failed_to_decode_instruction(ip)};
         }
 
-        m_trampoline_size += ix.length;
+        relocated_offsets.emplace_back(ip, m_trampoline_size);
+        m_trampoline_size += relocated_length(ix);
         m_original_bytes.insert(m_original_bytes.end(), ip, ip + ix.length);
 
         const auto is_relative = (ix.attributes & ZYDIS_ATTRIB_IS_RELATIVE) != 0;
 
+        // `66` truncates a short branch's target to 16 bits (in 32-bit mode, and on AMD in 64-bit mode). Widening or
+        // moving the branch would lose that.
+        if (ix.meta.branch_type == ZYDIS_BRANCH_TYPE_SHORT && (ix.attributes & ZYDIS_ATTRIB_HAS_OPERANDSIZE) != 0) {
+            return tl::unexpected{Error::unsupported_instruction_in_trampoline(ip)};
+        }
+
+#if SAFETYHOOK_ARCH_X86_64
+        // x64 copies calls as calls: `push imm32` can't hold a 64-bit return address, and a `ret` without its `call`
+        // breaks shadow stacks (see the x86 case below). A copied `call $+5` would then push a trampoline address for
+        // the code after it to read, so refuse it. `call [rip + x]` has no immediate and is fine.
+        if (ix.mnemonic == ZYDIS_MNEMONIC_CALL && (ix.attributes & ZYDIS_ATTRIB_IS_RELATIVE) != 0 &&
+            ix.raw.imm[0].size == 32 && ix.raw.imm[0].value.s == 0) {
+            return tl::unexpected{Error::unsupported_instruction_in_trampoline(ip)};
+        }
+#endif
+
         if (is_relative) {
-            if (ix.raw.disp.size == 32) {
-                const auto target_address = ip + ix.length + static_cast<int32_t>(ix.raw.disp.value);
-                desired_addresses.emplace_back(target_address);
-            } else if (ix.raw.imm[0].size == 32) {
-                const auto target_address = ip + ix.length + static_cast<int32_t>(ix.raw.imm[0].value.s);
-                desired_addresses.emplace_back(target_address);
-            } else if (ix.meta.category == ZYDIS_CATEGORY_COND_BR && ix.meta.branch_type == ZYDIS_BRANCH_TYPE_SHORT) {
-                const auto target_address = ip + ix.length + static_cast<int32_t>(ix.raw.imm[0].value.s);
-                desired_addresses.emplace_back(target_address);
-                m_trampoline_size += 4; // near conditional branches are 4 bytes larger.
-            } else if (ix.meta.category == ZYDIS_CATEGORY_UNCOND_BR && ix.meta.branch_type == ZYDIS_BRANCH_TYPE_SHORT) {
-                const auto target_address = ip + ix.length + static_cast<int32_t>(ix.raw.imm[0].value.s);
-                desired_addresses.emplace_back(target_address);
-                m_trampoline_size += 3; // near unconditional branches are 3 bytes larger.
-            } else {
+            const auto has_disp32 = ix.raw.disp.size == 32;
+            const auto is_short_branch =
+                (ix.meta.category == ZYDIS_CATEGORY_COND_BR || ix.meta.category == ZYDIS_CATEGORY_UNCOND_BR) &&
+                ix.meta.branch_type == ZYDIS_BRANCH_TYPE_SHORT;
+
+            if (!has_disp32 && ix.raw.imm[0].size != 32 && !is_short_branch) {
                 return tl::unexpected{Error::unsupported_instruction_in_trampoline(ip)};
             }
+
+#if SAFETYHOOK_ARCH_X86_64
+            const auto offset = has_disp32 ? ix.raw.disp.value : ix.raw.imm[0].value.s;
+            desired_addresses.emplace_back(ip + ix.length + static_cast<int32_t>(offset));
+#endif
         }
     }
 
-    auto trampoline_allocation = allocator->allocate_near(desired_addresses, m_trampoline_size);
+    m_trampoline_size += sizeof(TrampolineEpilogueE9);
 
-    if (!trampoline_allocation) {
+#if SAFETYHOOK_ARCH_X86_64
+    auto trampoline_allocation = allocator->allocate_near(desired_addresses, m_trampoline_size);
+#elif SAFETYHOOK_ARCH_X86_32
+    // A rel32 wraps around at 4 GB, so it reaches every address and the trampoline can be anywhere.
+    auto trampoline_allocation = allocator->allocate(m_trampoline_size);
+#endif
+
+    if (!trampoline_allocation.has_value()) {
         return tl::unexpected{Error::bad_allocation(trampoline_allocation.error())};
     }
 
-    m_trampoline = std::move(*trampoline_allocation);
+    m_trampoline = std::move(trampoline_allocation.value());
 
-    for (auto ip = m_target, tramp_ip = m_trampoline.data(); ip < m_target + m_original_bytes.size(); ip += ix.length) {
+    auto* tramp_ip = m_trampoline.data();
+
+    for (auto ip = m_target; ip < m_target + m_original_bytes.size(); ip += ix.length) {
         if (!decode(&ix, ip)) {
             m_trampoline.free();
             return tl::unexpected{Error::failed_to_decode_instruction(ip)};
         }
 
-        const auto is_relative = (ix.attributes & ZYDIS_ATTRIB_IS_RELATIVE) != 0;
-
-#if SAFETYHOOK_ARCH_X86_32
-        if (auto thunk_reg = x86_get_pc_thunk_register(ip, ix); thunk_reg) {
-            emit_mov_r32_imm32(tramp_ip, *thunk_reg, ip + ix.length);
-            tramp_ip += ix.length;
-            continue;
+        // A thread at the start isn't moved: it waits, then runs the new jmp into the hook. Sending it to the
+        // trampoline would skip the hook whenever the page is patched while the hook is enabled.
+        if (ip != m_target) {
+            m_ips_to_trampoline.emplace_back(ip, tramp_ip);
         }
-#endif
+
+        m_ips_to_original.emplace_back(tramp_ip, ip);
+
+        const auto is_relative = (ix.attributes & ZYDIS_ATTRIB_IS_RELATIVE) != 0;
 
         if (is_relative && ix.raw.disp.size == 32) {
             std::copy_n(ip, ix.length, tramp_ip);
@@ -610,42 +750,90 @@ tl::expected<void, InlineHook::Error> InlineHook::e9_hook(const std::shared_ptr<
             const auto new_disp = target_address - (tramp_ip + ix.length);
             store(tramp_ip + ix.raw.disp.offset, static_cast<int32_t>(new_disp));
             tramp_ip += ix.length;
-        } else if (is_relative && ix.raw.imm[0].size == 32) {
-            std::copy_n(ip, ix.length, tramp_ip);
-            const auto target_address = ip + ix.length + ix.raw.imm[0].value.s;
-            const auto new_disp = target_address - (tramp_ip + ix.length);
-            store(tramp_ip + ix.raw.imm[0].offset, static_cast<int32_t>(new_disp));
-            tramp_ip += ix.length;
-        } else if (ix.meta.category == ZYDIS_CATEGORY_COND_BR && ix.meta.branch_type == ZYDIS_BRANCH_TYPE_SHORT) {
-            const auto target_address = ip + ix.length + ix.raw.imm[0].value.s;
-            auto new_disp = target_address - (tramp_ip + 6);
+        } else if (is_relative) {
+            auto original_target = ip + ix.length + ix.raw.imm[0].value.s;
+            auto target_address = original_target;
 
-            // Handle the case where the target is now in the trampoline.
+            // A branch to an instruction we copied has to go to the copy.
             if (target_address >= m_target && target_address < m_target + m_original_bytes.size()) {
-                new_disp = static_cast<ptrdiff_t>(ix.raw.imm[0].value.s);
+                auto relocated = std::find_if(relocated_offsets.begin(), relocated_offsets.end(),
+                    [target_address](const auto& offset) { return offset.first == target_address; });
+
+                // The target is in the middle of an instruction.
+                if (relocated == relocated_offsets.end()) {
+                    m_trampoline.free();
+                    return tl::unexpected{Error::unsupported_instruction_in_trampoline(ip)};
+                }
+
+                target_address = m_trampoline.data() + relocated->second;
             }
 
-            *tramp_ip = 0x0F;
-            *(tramp_ip + 1) = 0x10 + ix.opcode;
-            store(tramp_ip + 2, static_cast<int32_t>(new_disp));
-            tramp_ip += 6;
-        } else if (ix.meta.category == ZYDIS_CATEGORY_UNCOND_BR && ix.meta.branch_type == ZYDIS_BRANCH_TYPE_SHORT) {
-            const auto target_address = ip + ix.length + ix.raw.imm[0].value.s;
-            auto new_disp = target_address - (tramp_ip + 5);
+#if SAFETYHOOK_ARCH_X86_32
+            // A copied call would return into the trampoline, and code reading its return address (like GCC's PC thunks
+            // or clang's `call $+5; pop eax`) would get a trampoline address. A call is at least 5 bytes, so it's
+            // always the last instruction copied: push the original return address and jump, so the callee returns
+            // straight to the original function. 32-bit code has no shadow stack for the `ret` to upset.
+            if (ix.meta.category == ZYDIS_CATEGORY_CALL) {
+                PushImm32 push{};
+                push.value = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(ip + ix.length));
+                store(tramp_ip, push);
+                store(tramp_ip + sizeof(push), make_jmp_e9(tramp_ip + sizeof(push), target_address));
 
-            // Handle the case where the target is now in the trampoline.
-            if (target_address >= m_target && target_address < m_target + m_original_bytes.size()) {
-                new_disp = static_cast<ptrdiff_t>(ix.raw.imm[0].value.s);
+                // Past the push, a thread is where the call would have taken it.
+                m_ips_to_original.emplace_back(tramp_ip + sizeof(push), original_target);
+                tramp_ip += sizeof(push) + sizeof(JmpE9);
+                continue;
             }
+#endif
 
-            *tramp_ip = 0xE9;
-            store(tramp_ip + 1, static_cast<int32_t>(new_disp));
-            tramp_ip += 5;
+            if (ix.raw.imm[0].size == 32) {
+                std::copy_n(ip, ix.length, tramp_ip);
+                const auto new_disp = target_address - (tramp_ip + ix.length);
+                store(tramp_ip + ix.raw.imm[0].offset, static_cast<int32_t>(new_disp));
+                tramp_ip += ix.length;
+            } else if (ix.meta.category == ZYDIS_CATEGORY_UNCOND_BR) {
+                store(tramp_ip, make_jmp_e9(tramp_ip, target_address));
+                tramp_ip += sizeof(JmpE9);
+            } else if ((ix.opcode & 0xF0) == 0x70) {
+                // `jcc rel8` (70..7F) -> `jcc rel32` (0F 80..8F). The prefixes that can be left (branch hints, `BND`,
+                // `REX`, `67`) are dropped. None of them changes the target: only the operand size truncates it (`66`
+                // is refused above), and `67` only picks the count register of `LOOP`/`JCXZ`.
+                Jcc0F8x jcc{};
+                jcc.opcode1 |= ix.opcode & 0x0F;
+                jcc.offset = static_cast<uint32_t>(target_address - (tramp_ip + sizeof(jcc)));
+                store(tramp_ip, jcc);
+                tramp_ip += sizeof(jcc);
+            } else {
+                // `LOOP`/`LOOPE`/`LOOPNE`/`JCXZ`/`JECXZ`/`JRCXZ` have no rel32 form. Copy the instruction as is (its
+                // `67` prefix picks the count register) and aim it at a `jmp rel32`:
+                //
+                //     loop taken
+                //     jmp short not_taken
+                // taken:
+                //     jmp target
+                // not_taken:
+                JmpEB jmp_to_not_taken{};
+                jmp_to_not_taken.offset = sizeof(JmpE9);
+                auto jmp_to_target = tramp_ip + ix.length + sizeof(jmp_to_not_taken);
+                std::copy_n(ip, ix.length, tramp_ip);
+                store(tramp_ip + ix.raw.imm[0].offset, static_cast<int8_t>(sizeof(jmp_to_not_taken)));
+                store(tramp_ip + ix.length, jmp_to_not_taken);
+                store(jmp_to_target, make_jmp_e9(jmp_to_target, target_address));
+
+                // A thread on either jump has already run the instruction, so it continues where that sent it.
+                m_ips_to_original.emplace_back(tramp_ip + ix.length, ip + ix.length);
+                m_ips_to_original.emplace_back(jmp_to_target, original_target);
+                tramp_ip = jmp_to_target + sizeof(JmpE9);
+            }
         } else {
             std::copy_n(ip, ix.length, tramp_ip);
             tramp_ip += ix.length;
         }
     }
+
+    // The first pass sized the trampoline with `relocated_length`, so the code written here has to end exactly where
+    // the epilogue starts.
+    assert(tramp_ip == m_trampoline.data() + m_trampoline_size - sizeof(TrampolineEpilogueE9));
 
     auto trampoline_epilogue = reinterpret_cast<TrampolineEpilogueE9*>(
         m_trampoline.address() + m_trampoline_size - sizeof(TrampolineEpilogueE9));
@@ -653,23 +841,26 @@ tl::expected<void, InlineHook::Error> InlineHook::e9_hook(const std::shared_ptr<
     // jmp from trampoline to original.
     auto src = reinterpret_cast<uint8_t*>(&trampoline_epilogue->jmp_to_original);
     auto dst = m_target + m_original_bytes.size();
+    m_ips_to_original.emplace_back(src, dst);
 
-    if (auto result = emit_jmp_e9(src, dst); !result) {
+    if (auto result = emit_jmp_e9(src, dst); !result.has_value()) {
         return tl::unexpected{result.error()};
     }
 
-    // jmp from trampoline to destination.
+    // jmp from trampoline to destination. A thread on it has entered the hook, so it keeps going to the destination
+    // when the hook is disabled, even if the trampoline is released before its fault is handled.
     src = reinterpret_cast<uint8_t*>(&trampoline_epilogue->jmp_to_destination);
     dst = m_destination;
+    m_ips_to_original.emplace_back(src, dst);
 
 #if SAFETYHOOK_ARCH_X86_64
     auto data = reinterpret_cast<uint8_t*>(&trampoline_epilogue->destination_address);
 
-    if (auto result = emit_jmp_ff(src, dst, data); !result) {
+    if (auto result = emit_jmp_ff(src, dst, data); !result.has_value()) {
         return tl::unexpected{result.error()};
     }
 #elif SAFETYHOOK_ARCH_X86_32
-    if (auto result = emit_jmp_e9(src, dst); !result) {
+    if (auto result = emit_jmp_e9(src, dst); !result.has_value()) {
         return tl::unexpected{result.error()};
     }
 #endif
@@ -683,6 +874,9 @@ tl::expected<void, InlineHook::Error> InlineHook::e9_hook(const std::shared_ptr<
 tl::expected<void, InlineHook::Error> InlineHook::ff_hook(const std::shared_ptr<Allocator>& allocator) {
     m_original_bytes.clear();
     m_trampoline_size = sizeof(TrampolineEpilogueFF);
+    m_ips_to_trampoline.clear();
+    m_ips_to_original.clear();
+    std::vector<size_t> instruction_offsets{};
     ZydisDecodedInstruction ix{};
 
     for (auto ip = m_target; ip < m_target + sizeof(JmpFF) + sizeof(uintptr_t); ip += ix.length) {
@@ -697,19 +891,30 @@ tl::expected<void, InlineHook::Error> InlineHook::ff_hook(const std::shared_ptr<
             return tl::unexpected{Error::ip_relative_instruction_out_of_range(ip)};
         }
 
+        instruction_offsets.emplace_back(m_original_bytes.size());
         m_original_bytes.insert(m_original_bytes.end(), ip, ip + ix.length);
         m_trampoline_size += ix.length;
     }
 
     auto trampoline_allocation = allocator->allocate(m_trampoline_size);
 
-    if (!trampoline_allocation) {
+    if (!trampoline_allocation.has_value()) {
         return tl::unexpected{Error::bad_allocation(trampoline_allocation.error())};
     }
 
-    m_trampoline = std::move(*trampoline_allocation);
+    m_trampoline = std::move(trampoline_allocation.value());
 
     std::copy(m_original_bytes.begin(), m_original_bytes.end(), m_trampoline.data());
+
+    // The instructions are copied as is, so they keep their offsets. Like in `e9_hook`, a thread at the start isn't
+    // moved.
+    for (auto offset : instruction_offsets) {
+        if (offset != 0) {
+            m_ips_to_trampoline.emplace_back(m_target + offset, m_trampoline.data() + offset);
+        }
+
+        m_ips_to_original.emplace_back(m_trampoline.data() + offset, m_target + offset);
+    }
 
     const auto trampoline_epilogue =
         reinterpret_cast<TrampolineEpilogueFF*>(m_trampoline.data() + m_trampoline_size - sizeof(TrampolineEpilogueFF));
@@ -718,8 +923,9 @@ tl::expected<void, InlineHook::Error> InlineHook::ff_hook(const std::shared_ptr<
     auto src = reinterpret_cast<uint8_t*>(&trampoline_epilogue->jmp_to_original);
     auto dst = m_target + m_original_bytes.size();
     auto data = reinterpret_cast<uint8_t*>(&trampoline_epilogue->original_address);
+    m_ips_to_original.emplace_back(src, dst);
 
-    if (auto result = emit_jmp_ff(src, dst, data); !result) {
+    if (auto result = emit_jmp_ff(src, dst, data); !result.has_value()) {
         return tl::unexpected{result.error()};
     }
 
@@ -736,17 +942,29 @@ tl::expected<void, InlineHook::Error> InlineHook::enable() {
         return {};
     }
 
+    if (m_bypassed) {
+        if (auto result = redirect_entry(m_destination); !result.has_value()) {
+            return result;
+        }
+
+        if (has_hooks_above()) {
+            m_bypassed = false;
+            m_enabled = true;
+            return {};
+        }
+    }
+
     std::optional<Error> error;
 
     // jmp from original to trampoline.
-    trap_threads(m_target, m_trampoline.data(), m_original_bytes.size(), [this, &error] {
+    auto emit_jmp = [this, &error] {
         if (m_type == Type::E9) {
             auto trampoline_epilogue = reinterpret_cast<TrampolineEpilogueE9*>(
                 m_trampoline.address() + m_trampoline_size - sizeof(TrampolineEpilogueE9));
 
             if (auto result = emit_jmp_e9(m_target,
                     reinterpret_cast<uint8_t*>(&trampoline_epilogue->jmp_to_destination), m_original_bytes.size());
-                !result) {
+                !result.has_value()) {
                 error = result.error();
             }
         }
@@ -754,17 +972,24 @@ tl::expected<void, InlineHook::Error> InlineHook::enable() {
 #if SAFETYHOOK_ARCH_X86_64
         if (m_type == Type::FF) {
             if (auto result = emit_jmp_ff(m_target, m_destination, m_target + sizeof(JmpFF), m_original_bytes.size());
-                !result) {
+                !result.has_value()) {
                 error = result.error();
             }
         }
 #endif
-    });
+    };
 
-    if (error) {
+    if (auto result = trap_threads(
+            m_target, m_original_bytes.size(), m_trampoline.data(), m_trampoline_size, m_ips_to_trampoline, emit_jmp);
+        !result.has_value()) {
+        return tl::unexpected{Error::failed_to_unprotect(m_target)};
+    }
+
+    if (error.has_value()) {
         return tl::unexpected{*error};
     }
 
+    m_bypassed = false;
     m_enabled = true;
 
     return {};
@@ -777,24 +1002,112 @@ tl::expected<void, InlineHook::Error> InlineHook::disable() {
         return {};
     }
 
-    trap_threads(m_trampoline.data(), m_target, m_original_bytes.size(),
-        [this] { std::copy(m_original_bytes.begin(), m_original_bytes.end(), m_target); });
+    // If the trampoline was freed by other code, the target is restored at least.
+    if (has_hooks_above() && redirect_entry(m_trampoline.data()).has_value()) {
+        m_enabled = false;
+        m_bypassed = true;
+
+        return {};
+    }
+
+    // The trampoline is still valid, so a thread in it can stay there. One at its start would run the hook again if it
+    // was moved to the target and the hook was enabled before it continued.
+    return unhook({});
+}
+
+tl::expected<void, InlineHook::Error> InlineHook::unhook(const std::vector<std::pair<uint8_t*, uint8_t*>>& ip_map) {
+    std::function<void()> restore{};
+
+    if (m_enabled || m_bypassed) {
+        restore = [this] { std::copy(m_original_bytes.begin(), m_original_bytes.end(), m_target); };
+    }
+
+    auto result =
+        trap_threads(m_trampoline.data(), m_trampoline_size, m_target, m_original_bytes.size(), ip_map, restore);
+
+    // Other code can free the trampoline while the target is still there. No thread can run in it then, so only the
+    // target is patched. A failed `trap_threads` hasn't changed anything, so it can be called again.
+    if (!result.has_value() && restore) {
+        result = trap_threads(m_target, m_original_bytes.size(), m_target, m_original_bytes.size(), {}, restore);
+    }
+
+    if (!result.has_value()) {
+        return tl::unexpected{Error::failed_to_unprotect(m_target)};
+    }
 
     m_enabled = false;
+    m_bypassed = false;
+
+    return {};
+}
+
+// The jump to the destination at the end of an E9 trampoline, which the patch leads to.
+uint8_t* InlineHook::entry() const {
+    if (m_type != Type::E9) {
+        return nullptr;
+    }
+
+    return m_trampoline.data() + m_trampoline_size - sizeof(TrampolineEpilogueE9) + sizeof(JmpE9);
+}
+
+bool InlineHook::has_hooks_above() const {
+    auto& [mutex, by_entry] = stacks();
+    std::scoped_lock lock{mutex};
+    return by_entry.count(entry()) != 0;
+}
+
+tl::expected<void, InlineHook::Error> InlineHook::redirect_entry(uint8_t* destination) {
+    auto write = [src = entry(), destination] {
+#if SAFETYHOOK_ARCH_X86_64
+        store(src + sizeof(JmpFF), destination);
+#elif SAFETYHOOK_ARCH_X86_32
+        store(src, make_jmp_e9(src, destination));
+#endif
+    };
+
+    if (auto result = trap_threads(
+            m_target, m_original_bytes.size(), m_trampoline.data(), m_trampoline_size, m_ips_to_trampoline, write);
+        !result.has_value()) {
+        return tl::unexpected{Error::failed_to_unprotect(m_target)};
+    }
+
+    // The entry was added last. A thread on it doesn't enter the hook anymore once it's bypassed.
+    m_ips_to_original.back().second = destination == m_destination ? m_destination : m_target;
 
     return {};
 }
 
 void InlineHook::destroy() {
-    [[maybe_unused]] auto disable_result = disable();
-
     std::scoped_lock lock{m_mutex};
 
     if (!m_trampoline) {
         return;
     }
 
+    auto& [mutex, by_entry] = stacks();
+
+    if (has_hooks_above()) {
+        [[maybe_unused]] auto disable_result = disable();
+        std::scoped_lock stacks_lock{mutex};
+
+        if (auto stack = by_entry.find(entry()); stack != by_entry.end()) {
+            stack->second.removed = std::move(*this);
+            return;
+        }
+    }
+
+    // The trampoline is about to be freed, so threads in it are moved to the target, even if the hook was disabled
+    // earlier.
+    [[maybe_unused]] auto unhook_result = unhook(m_ips_to_original);
     m_trampoline.free();
+
+    // The hook below may have been removed earlier. If this was the last hook on it, it's destroyed now.
+    std::map<uint8_t*, Stack>::node_type below{};
+    std::scoped_lock stacks_lock{mutex};
+
+    if (auto stack = by_entry.find(m_below); stack != by_entry.end() && --stack->second.hooks == 0) {
+        below = by_entry.extract(stack);
+    }
 }
 } // namespace safetyhook
 
@@ -877,12 +1190,12 @@ tl::expected<MidHook, MidHook::Error> MidHook::create(
     MidHook hook{};
 
     if (const auto setup_result = hook.setup(allocator, reinterpret_cast<uint8_t*>(target), destination);
-        !setup_result) {
+        !setup_result.has_value()) {
         return tl::unexpected{setup_result.error()};
     }
 
     if (!(flags & StartDisabled)) {
-        if (auto enable_result = hook.enable(); !enable_result) {
+        if (auto enable_result = hook.enable(); !enable_result.has_value()) {
             return tl::unexpected{enable_result.error()};
         }
     }
@@ -919,11 +1232,11 @@ tl::expected<void, MidHook::Error> MidHook::setup(
 
     auto stub_allocation = allocator->allocate(asm_data.size());
 
-    if (!stub_allocation) {
+    if (!stub_allocation.has_value()) {
         return tl::unexpected{Error::bad_allocation(stub_allocation.error())};
     }
 
-    m_stub = std::move(*stub_allocation);
+    m_stub = std::move(stub_allocation.value());
 
     std::copy(asm_data.begin(), asm_data.end(), m_stub.data());
 
@@ -939,12 +1252,12 @@ tl::expected<void, MidHook::Error> MidHook::setup(
 
     auto hook_result = InlineHook::create(allocator, m_target, m_stub.data(), InlineHook::StartDisabled);
 
-    if (!hook_result) {
+    if (!hook_result.has_value()) {
         m_stub.free();
         return tl::unexpected{Error::bad_inline_hook(hook_result.error())};
     }
 
-    m_hook = std::move(*hook_result);
+    m_hook = std::move(hook_result.value());
 
 #if SAFETYHOOK_ARCH_X86_64
     store(m_stub.data() + sizeof(asm_data) - 8, m_hook.trampoline().data());
@@ -956,7 +1269,7 @@ tl::expected<void, MidHook::Error> MidHook::setup(
 }
 
 tl::expected<void, MidHook::Error> MidHook::enable() {
-    if (auto enable_result = m_hook.enable(); !enable_result) {
+    if (auto enable_result = m_hook.enable(); !enable_result.has_value()) {
         return tl::unexpected{Error::bad_inline_hook(enable_result.error())};
     }
 
@@ -964,7 +1277,7 @@ tl::expected<void, MidHook::Error> MidHook::enable() {
 }
 
 tl::expected<void, MidHook::Error> MidHook::disable() {
-    if (auto disable_result = m_hook.disable(); !disable_result) {
+    if (auto disable_result = m_hook.disable(); !disable_result.has_value()) {
         return tl::unexpected{Error::bad_inline_hook(disable_result.error())};
     }
 
@@ -979,8 +1292,11 @@ tl::expected<void, MidHook::Error> MidHook::disable() {
 
 #if SAFETYHOOK_OS_LINUX
 
+#include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <limits>
+#include <optional>
 
 #include <sys/mman.h>
 #include <unistd.h>
@@ -1010,14 +1326,20 @@ tl::expected<uint8_t*, OsError> vm_allocate(uint8_t* address, size_t size, VmAcc
         return tl::unexpected{OsError::FAILED_TO_ALLOCATE};
     }
 
+    // Without `MAP_FIXED`, `mmap` treats `address` as a hint and maps somewhere else if that range is taken.
+    if (address != nullptr && result != address) {
+        munmap(result, size);
+        return tl::unexpected{OsError::ADDRESS_NOT_AVAILABLE};
+    }
+
     return static_cast<uint8_t*>(result);
 }
 
-void vm_free(uint8_t* address) {
-    munmap(address, 0);
+void vm_free(uint8_t* address, size_t size) {
+    munmap(address, size);
 }
 
-tl::expected<uint32_t, OsError> vm_protect(uint8_t* address, size_t size, VmAccess access) {
+tl::expected<std::vector<VmProtection>, OsError> vm_protect(uint8_t* address, size_t size, VmAccess access) {
     int prot = 0;
 
     if (access == VM_ACCESS_R) {
@@ -1035,36 +1357,66 @@ tl::expected<uint32_t, OsError> vm_protect(uint8_t* address, size_t size, VmAcce
     return vm_protect(address, size, prot);
 }
 
-tl::expected<uint32_t, OsError> vm_protect(uint8_t* address, size_t size, uint32_t protect) {
-    auto mbi = vm_query(address);
+// Fails for an empty range or one that runs past the end of the address space, like on Windows.
+static bool is_valid_range(uint8_t* address, size_t size) {
+    return size != 0 && size <= std::numeric_limits<uintptr_t>::max() - reinterpret_cast<uintptr_t>(address);
+}
 
-    if (!mbi.has_value()) {
+tl::expected<std::vector<VmProtection>, OsError> vm_protect(uint8_t* address, size_t size, uint32_t protect) {
+    if (!is_valid_range(address, size)) {
         return tl::unexpected{OsError::FAILED_TO_PROTECT};
     }
 
-    uint32_t old_protect = 0;
+    const auto page_size = system_info().page_size;
+    auto* start = align_down(address, page_size);
+    auto* end = align_up(address + size, page_size);
 
-    if (mbi->access.read) {
-        old_protect |= PROT_READ;
-    }
-
-    if (mbi->access.write) {
-        old_protect |= PROT_WRITE;
-    }
-
-    if (mbi->access.execute) {
-        old_protect |= PROT_EXEC;
-    }
-
-    auto* addr = align_down(address, static_cast<size_t>(sysconf(_SC_PAGESIZE)));
-
-    size = size + static_cast<size_t>(address - addr);
-
-    if (mprotect(addr, size, static_cast<int>(protect)) == -1) {
+    // Rounding up to the page wrapped around the end of the address space.
+    if (end < address + size) {
         return tl::unexpected{OsError::FAILED_TO_PROTECT};
     }
 
-    return old_protect;
+    std::vector<VmProtection> old_protections{};
+    auto* next = start;
+
+    // `mprotect` changes every mapping before the one it fails on. So a range that isn't fully mapped fails here,
+    // before anything changes, and each mapping's protection is kept to put it back if `mprotect` fails anyway.
+    while (next < end) {
+        const auto mbi = vm_query(next);
+
+        if (!mbi.has_value() || mbi->is_free) {
+            return tl::unexpected{OsError::FAILED_TO_PROTECT};
+        }
+
+        uint32_t old_protect = 0;
+
+        if (mbi->access.read) {
+            old_protect |= PROT_READ;
+        }
+
+        if (mbi->access.write) {
+            old_protect |= PROT_WRITE;
+        }
+
+        if (mbi->access.execute) {
+            old_protect |= PROT_EXEC;
+        }
+
+        // `size` runs from the queried page (`next`) to the end of the mapping.
+        auto* mapping_end = std::min(end, next + mbi->size);
+        old_protections.push_back({next, static_cast<size_t>(mapping_end - next), old_protect});
+        next = mapping_end;
+    }
+
+    if (mprotect(start, static_cast<size_t>(end - start), static_cast<int>(protect)) == -1) {
+        for (const auto& old_protection : old_protections) {
+            mprotect(old_protection.address, old_protection.size, static_cast<int>(old_protection.protect));
+        }
+
+        return tl::unexpected{OsError::FAILED_TO_PROTECT};
+    }
+
+    return old_protections;
 }
 
 tl::expected<VmBasicInfo, OsError> vm_query(uint8_t* address) {
@@ -1074,57 +1426,57 @@ tl::expected<VmBasicInfo, OsError> vm_query(uint8_t* address) {
         return tl::unexpected{OsError::FAILED_TO_QUERY};
     }
 
+    // Match `VirtualQuery` on Windows: `address` is the start of a mapping, or the queried page for free memory, and
+    // `size` runs from the queried page to the end of the region.
+    const auto si = system_info();
+    const auto queried_address = reinterpret_cast<unsigned long>(address);
+    const auto queried_page = align_down(queried_address, si.page_size);
+    auto last_end = reinterpret_cast<unsigned long>(si.min_address); // End of the previous mapping.
+    std::optional<VmBasicInfo> info{};
     char line[512];
-    unsigned long start;
-    unsigned long end;
-    char perms[5];
-    unsigned long offset;
-    unsigned int dev_major;
-    unsigned int dev_minor;
-    unsigned long inode;
-    char path[256];
-    unsigned long last_end =
-        reinterpret_cast<unsigned long>(system_info().min_address); // Track the end address of the last mapping.
-    auto addr = reinterpret_cast<unsigned long>(address);
-    std::optional<VmBasicInfo> info = std::nullopt;
+    bool at_line_start = true;
 
     while (fgets(line, sizeof(line), maps) != nullptr) {
-        path[0] = '\0';
+        // `fgets` splits a line longer than `line` (a long path) into pieces. Only the first has the address range.
+        const bool is_line_start = at_line_start;
+        at_line_start = std::strchr(line, '\n') != nullptr;
 
-        if (sscanf(line, "%lx-%lx %4s %lx %x:%x %lu %255[^\n]", &start, &end, perms, &offset, &dev_major, &dev_minor,
-                &inode, path) < 7) {
+        unsigned long start{};
+        unsigned long end{};
+        char perms[5]{};
+
+        if (!is_line_start || sscanf(line, "%lx-%lx %4s", &start, &end, perms) != 3) {
             continue;
         }
 
-        if (last_end < start && addr >= last_end && addr < start) {
-            info = std::make_optional<VmBasicInfo>(
-                {reinterpret_cast<uint8_t*>(last_end), start - last_end, VmAccess{}, true});
+        if (queried_address < start) {
+            if (queried_address >= last_end) {
+                info = VmBasicInfo{reinterpret_cast<uint8_t*>(queried_page), start - queried_page, VmAccess{}, true};
+            }
 
             break;
         }
 
         last_end = end;
 
-        if (addr >= start && addr < end) {
-            info = std::make_optional<VmBasicInfo>({reinterpret_cast<uint8_t*>(start), end - start, VmAccess{}, false});
-
-            if (perms[0] == 'r') {
-                info->access.read = true;
-            }
-
-            if (perms[1] == 'w') {
-                info->access.write = true;
-            }
-
-            if (perms[2] == 'x') {
-                info->access.execute = true;
-            }
-
+        if (queried_address < end) {
+            VmAccess access{};
+            access.read = perms[0] == 'r';
+            access.write = perms[1] == 'w';
+            access.execute = perms[2] == 'x';
+            info = VmBasicInfo{reinterpret_cast<uint8_t*>(start), end - queried_page, access, false};
             break;
         }
     }
 
     fclose(maps);
+
+    // Memory above the last mapping is free.
+    const auto max_address = reinterpret_cast<unsigned long>(si.max_address);
+
+    if (!info.has_value() && queried_address >= last_end && queried_address < max_address) {
+        info = VmBasicInfo{reinterpret_cast<uint8_t*>(queried_page), max_address - queried_page, VmAccess{}, true};
+    }
 
     if (!info.has_value()) {
         return tl::unexpected{OsError::FAILED_TO_QUERY};
@@ -1133,12 +1485,40 @@ tl::expected<VmBasicInfo, OsError> vm_query(uint8_t* address) {
     return info.value();
 }
 
-bool vm_is_readable(uint8_t* address, [[maybe_unused]] size_t size) {
-    return vm_query(address).value_or(VmBasicInfo{}).access.read;
+// Checks every region in `[address, address + size)`, like `IsBadReadPtr` on Windows. A `size` of 0 checks the page
+// `address` is on.
+template <typename HasAccess> static bool vm_range_has_access(uint8_t* address, size_t size, HasAccess has_access) {
+    const auto start = reinterpret_cast<uintptr_t>(address);
+    const auto last_byte = start + (size == 0 ? 0 : size - 1);
+
+    // The range wraps around the end of the address space.
+    if (last_byte < start) {
+        return false;
+    }
+
+    const auto page_size = system_info().page_size;
+    auto next = start;
+
+    while (next <= last_byte) {
+        const auto info = vm_query(reinterpret_cast<uint8_t*>(next));
+
+        if (!info.has_value() || !has_access(info->access)) {
+            return false;
+        }
+
+        // `size` runs from the queried page to the end of the region, so this is the start of the next region.
+        next = align_down(next, page_size) + info->size;
+    }
+
+    return true;
 }
 
-bool vm_is_writable(uint8_t* address, [[maybe_unused]] size_t size) {
-    return vm_query(address).value_or(VmBasicInfo{}).access.write;
+bool vm_is_readable(uint8_t* address, size_t size) {
+    return vm_range_has_access(address, size, [](const VmAccess& access) { return access.read; });
+}
+
+bool vm_is_writable(uint8_t* address, size_t size) {
+    return vm_range_has_access(address, size, [](const VmAccess& access) { return access.write; });
 }
 
 bool vm_is_executable(uint8_t* address) {
@@ -1161,13 +1541,50 @@ SystemInfo system_info() {
     return info;
 }
 
-void trap_threads([[maybe_unused]] uint8_t* from, [[maybe_unused]] uint8_t* to, [[maybe_unused]] size_t len,
-    const std::function<void()>& run_fn) {
-    auto from_protect = vm_protect(from, len, VM_ACCESS_RWX).value_or(0);
-    auto to_protect = vm_protect(to, len, VM_ACCESS_RWX).value_or(0);
+// Puts back what `vm_protect` returned.
+static void restore_protections(const std::vector<VmProtection>& old_protections) {
+    for (const auto& old_protection : old_protections) {
+        [[maybe_unused]] auto restored =
+            vm_protect(old_protection.address, old_protection.size, old_protection.protect);
+    }
+}
+
+tl::expected<void, OsError> trap_threads(uint8_t* from, size_t from_size, uint8_t* to, size_t to_size,
+    [[maybe_unused]] const std::vector<std::pair<uint8_t*, uint8_t*>>& ip_map, const std::function<void()>& run_fn) {
+    if (!is_valid_range(from, from_size) || !is_valid_range(to, to_size)) {
+        return tl::unexpected{OsError::FAILED_TO_PROTECT};
+    }
+
+    // Threads aren't moved on Linux, so without `run_fn` there's nothing to do (e.g. destroying a hook that isn't
+    // enabled). Changing the protections anyway could race with another thread patching the same page.
+    if (!run_fn) {
+        return {};
+    }
+
+    // `to` is put back first, so a page in both ranges ends up with its protection from before either.
+    constexpr uint32_t rwx = PROT_READ | PROT_WRITE | PROT_EXEC;
+    const auto from_protections = vm_protect(from, from_size, rwx);
+
+    if (!from_protections.has_value()) {
+        return tl::unexpected{from_protections.error()};
+    }
+
+    const auto to_protections = vm_protect(to, to_size, rwx);
+
+    if (!to_protections.has_value()) {
+        restore_protections(from_protections.value());
+        return tl::unexpected{to_protections.error()};
+    }
+
     run_fn();
-    vm_protect(to, len, to_protect);
-    vm_protect(from, len, from_protect);
+
+    restore_protections(to_protections.value());
+    restore_protections(from_protections.value());
+
+    return {};
+}
+
+void forget_traps([[maybe_unused]] uint8_t* address, [[maybe_unused]] size_t size) {
 }
 
 void fix_ip([[maybe_unused]] ThreadContext ctx, [[maybe_unused]] uint8_t* old_ip, [[maybe_unused]] uint8_t* new_ip) {
@@ -1181,9 +1598,13 @@ void fix_ip([[maybe_unused]] ThreadContext ctx, [[maybe_unused]] uint8_t* old_ip
 // Source file: os.windows.cpp
 //
 
+#include <algorithm>
+#include <atomic>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 
 
 #if SAFETYHOOK_OS_WINDOWS
@@ -1220,17 +1641,20 @@ tl::expected<uint8_t*, OsError> vm_allocate(uint8_t* address, size_t size, VmAcc
     auto* result = VirtualAlloc(address, size, MEM_COMMIT | MEM_RESERVE, protect);
 
     if (result == nullptr) {
-        return tl::unexpected{OsError::FAILED_TO_ALLOCATE};
+        // `VirtualAlloc` sets this error when part of the range is already reserved.
+        return tl::unexpected{
+            GetLastError() == ERROR_INVALID_ADDRESS ? OsError::ADDRESS_NOT_AVAILABLE : OsError::FAILED_TO_ALLOCATE};
     }
 
     return static_cast<uint8_t*>(result);
 }
 
-void vm_free(uint8_t* address) {
+void vm_free(uint8_t* address, [[maybe_unused]] size_t size) {
+    // MEM_RELEASE frees the whole reservation and requires a size of 0.
     VirtualFree(address, 0, MEM_RELEASE);
 }
 
-tl::expected<uint32_t, OsError> vm_protect(uint8_t* address, size_t size, VmAccess access) {
+tl::expected<std::vector<VmProtection>, OsError> vm_protect(uint8_t* address, size_t size, VmAccess access) {
     DWORD protect = 0;
 
     if (access == VM_ACCESS_R) {
@@ -1248,14 +1672,78 @@ tl::expected<uint32_t, OsError> vm_protect(uint8_t* address, size_t size, VmAcce
     return vm_protect(address, size, protect);
 }
 
-tl::expected<uint32_t, OsError> vm_protect(uint8_t* address, size_t size, uint32_t protect) {
-    DWORD old_protect = 0;
+// Fails for an empty range or one that runs past the end of the address space, like `VirtualProtect` does for an empty
+// one.
+static bool is_valid_range(uint8_t* address, size_t size) {
+    return size != 0 && size <= std::numeric_limits<uintptr_t>::max() - reinterpret_cast<uintptr_t>(address);
+}
 
-    if (VirtualProtect(address, size, protect, &old_protect) == FALSE) {
+// `VirtualProtect` only returns the old protection of a range's first page, so each page is changed on its own. The
+// pages are listed before any of them is protected, since nothing can allocate while they are (the heap's code can be
+// on one of them). Each region is checked before its pages are listed, so a range that isn't mapped fails at its first
+// bad region instead of after listing all of it.
+static tl::expected<std::vector<VmProtection>, OsError> pages_of(uint8_t* address, size_t size, size_t page_size) {
+    std::vector<VmProtection> pages{};
+    auto* page = align_down(address, page_size);
+    auto* end = address + size;
+
+    while (page < end) {
+        MEMORY_BASIC_INFORMATION mbi{};
+
+        if (VirtualQuery(page, &mbi, sizeof(mbi)) == 0 || mbi.State != MEM_COMMIT) {
+            return tl::unexpected{OsError::FAILED_TO_PROTECT};
+        }
+
+        auto* region_end = static_cast<uint8_t*>(mbi.BaseAddress) + mbi.RegionSize;
+
+        for (; page < end && page < region_end; page += page_size) {
+            pages.push_back({page, page_size, 0});
+        }
+    }
+
+    return pages;
+}
+
+// Puts back the first `count` pages.
+static void restore_pages(const std::vector<VmProtection>& pages, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+        DWORD old_protect = 0;
+        VirtualProtect(pages[i].address, pages[i].size, pages[i].protect, &old_protect);
+    }
+}
+
+// Gives each page `protect` and keeps its old protection. If a page fails, the ones before it are put back.
+static tl::expected<void, OsError> protect_pages(std::vector<VmProtection>& pages, uint32_t protect) {
+    for (size_t i = 0; i < pages.size(); ++i) {
+        DWORD old_protect = 0;
+
+        if (VirtualProtect(pages[i].address, pages[i].size, protect, &old_protect) == FALSE) {
+            restore_pages(pages, i);
+            return tl::unexpected{OsError::FAILED_TO_PROTECT};
+        }
+
+        pages[i].protect = old_protect;
+    }
+
+    return {};
+}
+
+tl::expected<std::vector<VmProtection>, OsError> vm_protect(uint8_t* address, size_t size, uint32_t protect) {
+    if (!is_valid_range(address, size)) {
         return tl::unexpected{OsError::FAILED_TO_PROTECT};
     }
 
-    return old_protect;
+    auto pages = pages_of(address, size, system_info().page_size);
+
+    if (!pages.has_value()) {
+        return tl::unexpected{pages.error()};
+    }
+
+    if (auto protected_pages = protect_pages(pages.value(), protect); !protected_pages.has_value()) {
+        return tl::unexpected{protected_pages.error()};
+    }
+
+    return pages;
 }
 
 tl::expected<VmBasicInfo, OsError> vm_query(uint8_t* address) {
@@ -1272,7 +1760,8 @@ tl::expected<VmBasicInfo, OsError> vm_query(uint8_t* address) {
     access.execute = (mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE)) != 0;
 
     VmBasicInfo info{};
-    info.address = static_cast<uint8_t*>(mbi.AllocationBase);
+    // Free memory has no allocation base; report the queried page instead.
+    info.address = static_cast<uint8_t*>(mbi.State == MEM_FREE ? mbi.BaseAddress : mbi.AllocationBase);
     info.size = mbi.RegionSize;
     info.access = access;
     info.is_free = mbi.State == MEM_FREE;
@@ -1338,20 +1827,37 @@ SystemInfo system_info() {
 }
 
 struct TrapInfo {
-    uint8_t* from_page_start;
-    uint8_t* from_page_end;
     uint8_t* from;
-    uint8_t* to_page_start;
-    uint8_t* to_page_end;
-    uint8_t* to;
-    size_t len;
+    size_t from_size;
+    std::vector<std::pair<uint8_t*, uint8_t*>> ip_map;
 };
 
 class TrapManager final {
 public:
+    using Traps = std::map<uint8_t*, TrapInfo>;
+    using Pages = std::set<uint8_t*>;
+
     static std::mutex mutex;
     static std::unique_ptr<TrapManager> instance;
     static bool is_destructed;
+    // Set once `instance` is created, so `forget_traps` doesn't lock `mutex` before then (e.g. from a static destructor
+    // after `mutex` is destroyed, when no hook was ever enabled).
+    static std::atomic<bool> is_created;
+    // How many `trap_threads` calls have pages protected right now, and how many have finished. A call that finishes
+    // increments `patched` before it decrements `patching`.
+    static std::atomic<int32_t> patching;
+    static std::atomic<uint32_t> patched;
+
+    // The ranges of the `trap_threads` call that's patching. It's set under `mutex` before any page is protected, and a
+    // thread that faults in them waits until that call has restored the protections and replaced the traps, or failed.
+    struct Held {
+        uint8_t* from;
+        size_t from_size;
+        uint8_t* to;
+        size_t to_size;
+    };
+
+    static std::atomic<const Held*> held;
 
     TrapManager() { m_trap_veh = AddVectoredExceptionHandler(1, trap_handler); }
     ~TrapManager() {
@@ -1363,7 +1869,7 @@ public:
 
     TrapInfo* find_trap(uint8_t* address) {
         auto search = std::find_if(m_traps.begin(), m_traps.end(), [address](auto& trap) {
-            return address >= trap.second.from && address < trap.second.from + trap.second.len;
+            return address >= trap.second.from && address < trap.second.from + trap.second.from_size;
         });
 
         if (search == m_traps.end()) {
@@ -1373,92 +1879,208 @@ public:
         return &search->second;
     }
 
-    TrapInfo* find_trap_page(uint8_t* address) {
-        auto search = std::find_if(m_traps.begin(), m_traps.end(), [address](auto& trap) {
-            return address >= trap.second.from_page_start && address < trap.second.from_page_end;
-        });
+    // Where the trap at `address` sends a thread whose IP is `ip`, or null if `ip` isn't in that trap's map.
+    uint8_t* map_ip(uint8_t* address, uint8_t* ip) {
+        auto* trap = find_trap(address);
 
-        if (search != m_traps.end()) {
-            return &search->second;
+        if (trap == nullptr) {
+            return nullptr;
         }
 
-        search = std::find_if(m_traps.begin(), m_traps.end(), [address](auto& trap) {
-            return address >= trap.second.to_page_start && address < trap.second.to_page_end;
-        });
+        auto pair =
+            std::find_if(trap->ip_map.begin(), trap->ip_map.end(), [ip](const auto& pair) { return pair.first == ip; });
 
-        if (search != m_traps.end()) {
-            return &search->second;
-        }
-
-        return nullptr;
+        return pair != trap->ip_map.end() ? pair->second : nullptr;
     }
 
-    void add_trap(uint8_t* from, uint8_t* to, size_t len) {
-        TrapInfo info{};
-        info.from_page_start = align_down(from, 0x1000);
-        info.from_page_end = align_up(from + len, 0x1000);
-        info.from = from;
-        info.to_page_start = align_down(to, 0x1000);
-        info.to_page_end = align_up(to + len, 0x1000);
-        info.to = to;
-        info.len = len;
+    bool is_trapped_page(uint8_t* address) const { return m_pages.count(align_down(address, m_page_size)) != 0; }
 
-        m_traps.insert_or_assign(from, std::move(info));
+    // A page stays trapped even after its trap is replaced, so a fault there that's handled late is still resumed.
+    void trap_pages(Pages& pages) { m_pages.merge(pages); }
+
+    // The caller builds `trap` (one trap for `from`) before taking the mutex. The traps this replaces are moved to
+    // `replaced`, so the caller frees them. Only map nodes are moved here, so nothing is allocated or freed under the
+    // mutex.
+    void add_trap(Traps& trap, uint8_t* to, size_t to_size, Traps& replaced) {
+        auto& info = trap.begin()->second;
+
+        // An older trap for the same `from` is replaced even if the overlap checks below miss it (e.g. when `from_size`
+        // is 0), so the new trap can always be added.
+        replaced.insert(m_traps.extract(info.from));
+
+        // Traps are kept, so a fault that's handled after `trap_threads` returns is still moved. An older trap whose
+        // `from` overlaps this trap's `from` describes code that used to be there (this hook before it was disabled),
+        // so it would send threads to the wrong place. An older trap on `to` is only replaced if it moves nothing or
+        // sends threads into `from` (this hook going the other way, which would bounce them back and forth). Any other
+        // trap there belongs to another hook on `to` (e.g. one on this hook's trampoline), and its code is still there.
+        // `forget_traps` drops a freed trampoline's traps when its memory is handed out again.
+        extract_traps(info.from, info.from_size, replaced);
+        extract_traps(to, to_size, replaced, info.from, info.from_size);
+        m_traps.merge(trap);
+    }
+
+    // Moves the traps whose `from` overlaps [address, address + size) to `out`. With `into`, only the ones that move
+    // nothing or send a thread somewhere in [into, into + into_size).
+    void extract_traps(uint8_t* address, size_t size, Traps& out, uint8_t* into = nullptr, size_t into_size = 0) {
+        auto sends_into = [into, into_size](const TrapInfo& trap) {
+            return into == nullptr || trap.ip_map.empty() ||
+                   std::any_of(trap.ip_map.begin(), trap.ip_map.end(),
+                       [&](const auto& pair) { return pair.second >= into && pair.second < into + into_size; });
+        };
+
+        for (auto it = m_traps.begin(); it != m_traps.end();) {
+            if (overlaps(it->second, address, size) && sends_into(it->second)) {
+                out.insert(m_traps.extract(it++));
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    static bool is_held(uint8_t* address) {
+        auto* ranges = held.load();
+
+        return ranges != nullptr && ((address >= ranges->from && address < ranges->from + ranges->from_size) ||
+                                        (address >= ranges->to && address < ranges->to + ranges->to_size));
     }
 
 private:
-    std::map<uint8_t*, TrapInfo> m_traps;
+    Traps m_traps;
+    Pages m_pages;
+    // Read once here, so the trap handler doesn't call `GetSystemInfo`.
+    uint32_t m_page_size{system_info().page_size};
     PVOID m_trap_veh{};
+
+    static bool overlaps(const TrapInfo& trap, uint8_t* address, size_t size) {
+        return trap.from < address + size && address < trap.from + trap.from_size;
+    }
 
     static LONG CALLBACK trap_handler(PEXCEPTION_POINTERS exp) {
         auto exception_code = exp->ExceptionRecord->ExceptionCode;
 
-        if (exception_code != EXCEPTION_ACCESS_VIOLATION) {
+        // Trapped pages only lose execute access, so any other fault is a real one, and resuming it would just fault
+        // again forever.
+        if (exception_code != EXCEPTION_ACCESS_VIOLATION ||
+            exp->ExceptionRecord->ExceptionInformation[0] != EXCEPTION_EXECUTE_FAULT) {
             return EXCEPTION_CONTINUE_SEARCH;
         }
 
-        std::scoped_lock lock{mutex};
         auto* faulting_address = reinterpret_cast<uint8_t*>(exp->ExceptionRecord->ExceptionInformation[1]);
-        auto* trap = instance->find_trap(faulting_address);
-
-        if (trap == nullptr) {
-            if (instance->find_trap_page(faulting_address) != nullptr) {
-                return EXCEPTION_CONTINUE_EXECUTION;
-            } else {
-                return EXCEPTION_CONTINUE_SEARCH;
-            }
-        }
-
+        auto resumable = can_resume(faulting_address);
         auto* ctx = exp->ContextRecord;
 
-        for (size_t i = 0; i < trap->len; i++) {
-            fix_ip(ctx, trap->from + i, trap->to + i);
+#if SAFETYHOOK_ARCH_X86_64
+        auto* ip = reinterpret_cast<uint8_t*>(ctx->Rip);
+#elif SAFETYHOOK_ARCH_X86_32
+        auto* ip = reinterpret_cast<uint8_t*>(ctx->Eip);
+#endif
+
+        std::unique_lock lock{mutex};
+        auto* destination = instance->map_ip(faulting_address, ip);
+
+        // While a `trap_threads` call has its ranges protected, it isn't known yet if the traps will be replaced. That
+        // goes for where the thread is and for where a trap would send it (e.g. another hook on the same target is
+        // being enabled or destroyed). Moving it by the older traps could be wrong, and resuming it in place could let
+        // it run there after the patch is done without being moved. So it waits without the mutex and looks again. It
+        // doesn't call anything to wait (like `SwitchToThread`), since that could be the function being patched, and
+        // the call would fault and end up here again.
+        while (is_held(faulting_address) || (destination != nullptr && is_held(destination))) {
+            // The call that set `held` needs the mutex to finish, so taking it back after every pause could keep that
+            // call waiting for hundreds of milliseconds. `held` is cleared in the same locked block that increments
+            // `patched`, so wait for `patched` to change first.
+            auto patched_before = patched.load();
+            lock.unlock();
+
+            while (patched.load() == patched_before) {
+                YieldProcessor();
+            }
+
+            lock.lock();
+            destination = instance->map_ip(faulting_address, ip);
         }
 
-        return EXCEPTION_CONTINUE_EXECUTION;
+        // A thread at an instruction in a trap's map goes where the map says, even if the page can't run anymore (e.g.
+        // a trampoline whose memory was released right after it was unhooked).
+        if (destination != nullptr) {
+            // The destination can be hooked by another hook by now (e.g. a destroyed hook's target has another hook's
+            // jmp), and it doesn't fault there if that page isn't being patched. So it goes on to where that hook's
+            // trap sends it, which is the same instruction in that hook's trampoline.
+            if (auto* next = instance->map_ip(destination, destination); next != nullptr) {
+                destination = next;
+            }
+
+            fix_ip(ctx, ip, destination);
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+
+        // Any other IP on a trapped page (e.g. the middle of an instruction) stays where it is: the thread faults again
+        // until the protections are restored, then runs whatever is there.
+        return resumable && instance->is_trapped_page(faulting_address) ? EXCEPTION_CONTINUE_EXECUTION
+                                                                        : EXCEPTION_CONTINUE_SEARCH;
+    }
+
+    // A fault on a trapped page is expected while it's being patched, or when it's handled late and the page can run
+    // again. Otherwise, the page lost execute access for a real reason (e.g. it was freed and reused), and resuming
+    // would fault forever. This runs without the trap mutex, because `VirtualQuery` can be hooked, and disabling that
+    // hook holds the hook's mutex while it waits for the trap mutex.
+    static bool can_resume(uint8_t* address) {
+        while (true) {
+            auto patched_before = patched.load();
+
+            if (patching.load() != 0 || can_execute(address)) {
+                return true;
+            }
+
+            // A patch that protected the page before the query either still counts in `patching`, or has finished and
+            // changed `patched`. If neither happened, the page really can't run. Otherwise, it's checked again.
+            if (patching.load() == 0 && patched.load() == patched_before) {
+                return false;
+            }
+        }
+    }
+
+    static bool can_execute(uint8_t* address) {
+        MEMORY_BASIC_INFORMATION mbi{};
+
+        if (VirtualQuery(address, &mbi, sizeof(mbi)) == 0 || mbi.State != MEM_COMMIT) {
+            return false;
+        }
+
+        return (mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) !=
+               0;
     }
 };
 
 std::mutex TrapManager::mutex;
 std::unique_ptr<TrapManager> TrapManager::instance;
 bool TrapManager::is_destructed = false;
+std::atomic<bool> TrapManager::is_created = false;
+std::atomic<int32_t> TrapManager::patching = 0;
+std::atomic<uint32_t> TrapManager::patched = 0;
+std::atomic<const TrapManager::Held*> TrapManager::held = nullptr;
 
 void find_me() {
 }
 
 static std::mutex virtual_protect_mutex;
 
-void trap_threads(uint8_t* from, uint8_t* to, size_t len, const std::function<void()>& run_fn) {
+tl::expected<void, OsError> trap_threads(uint8_t* from, size_t from_size, uint8_t* to, size_t to_size,
+    const std::vector<std::pair<uint8_t*, uint8_t*>>& ip_map, const std::function<void()>& run_fn) {
+    if (!is_valid_range(from, from_size) || !is_valid_range(to, to_size)) {
+        return tl::unexpected{OsError::FAILED_TO_PROTECT};
+    }
+
     MEMORY_BASIC_INFORMATION find_me_mbi{};
     MEMORY_BASIC_INFORMATION from_mbi{};
     MEMORY_BASIC_INFORMATION to_mbi{};
 
     VirtualQuery(reinterpret_cast<void*>(find_me), &find_me_mbi, sizeof(find_me_mbi));
-    VirtualQuery(from, &from_mbi, sizeof(from_mbi));
-    VirtualQuery(to, &to_mbi, sizeof(to_mbi));
 
-    if (to_mbi.State != MEM_COMMIT) {
-        return;
+    // Either range can be freed (e.g. a module that was unloaded), and then `run_fn` can't write to it. It's checked
+    // before the trap is added, so nothing changes if it fails.
+    if (VirtualQuery(from, &from_mbi, sizeof(from_mbi)) == 0 || VirtualQuery(to, &to_mbi, sizeof(to_mbi)) == 0 ||
+        from_mbi.State != MEM_COMMIT || to_mbi.State != MEM_COMMIT) {
+        return tl::unexpected{OsError::FAILED_TO_QUERY};
     }
 
     auto new_protect = PAGE_READWRITE;
@@ -1467,41 +2089,153 @@ void trap_threads(uint8_t* from, uint8_t* to, size_t len, const std::function<vo
         new_protect = PAGE_EXECUTE_READWRITE;
     }
 
+    // `VirtualProtect` is called while the pages are protected, so the pages it's on have to stay executable. When it's
+    // the hooked function, it's in `from` while hooking and in `to` while unhooking.
     auto si = system_info();
-    auto* from_page_start = align_down(from, si.page_size);
-    auto* from_page_end = align_up(from + len, si.page_size);
     auto* vp_start = reinterpret_cast<uint8_t*>(&VirtualProtect);
     auto* vp_end = vp_start + 0x20;
+    auto overlaps_vp = [&](uint8_t* address, size_t size) {
+        return align_down(address, si.page_size) < vp_end && vp_start < align_up(address + size, si.page_size);
+    };
 
-    if (!(from_page_end < vp_start || vp_end < from_page_start)) {
+    if (overlaps_vp(from, from_size) || overlaps_vp(to, to_size)) {
         new_protect = PAGE_EXECUTE_READWRITE;
     }
 
-    if (!TrapManager::is_destructed) {
+    // Without `run_fn`, nothing is written: threads are only moved out of `from` (e.g. destroying a hook that's already
+    // disabled). The code in `to` doesn't change then, so it isn't protected, threads in it aren't held, and the traps
+    // for it are kept.
+    auto writes = static_cast<bool>(run_fn);
+
+    // The pages are put back in reverse order, so a page in both ranges ends up with its protection from before either.
+    std::vector<VmProtection> to_pages{};
+
+    if (writes) {
+        auto listed = pages_of(to, to_size, si.page_size);
+
+        if (!listed.has_value()) {
+            return tl::unexpected{listed.error()};
+        }
+
+        to_pages = std::move(listed.value());
+    }
+
+    auto listed_from = pages_of(from, from_size, si.page_size);
+
+    if (!listed_from.has_value()) {
+        return tl::unexpected{listed_from.error()};
+    }
+
+    auto from_pages = std::move(listed_from.value());
+
+    // The trap and its pages are built before the locks, and the traps it replaces are freed after them, so keeping
+    // track of traps doesn't allocate or free while they're held (only creating `TrapManager` the first time does).
+    TrapManager::Traps trap{};
+    trap.emplace(from, TrapInfo{from, from_size, ip_map});
+    TrapManager::Pages pages{};
+
+    for (const auto& page : from_pages) {
+        pages.insert(page.address);
+    }
+
+    for (const auto& page : to_pages) {
+        pages.insert(page.address);
+    }
+
+    TrapManager::Traps replaced{};
+    TrapManager::Held held{from, from_size, to, writes ? to_size : 0};
+
+    // Make sure we aren't working on a different address in the same memory page on a different thread. It's held from
+    // adding the trap until the patch is done or undone, so another call can't replace this call's trap in between.
+    std::scoped_lock vp_lock{virtual_protect_mutex};
+    auto trapping = !TrapManager::is_destructed;
+
+    if (!trapping) {
+        // The trap handler is gone (e.g. a module is unloading and its hooks are destroyed after safetyhook's statics),
+        // so a thread that faults here would crash. Keep the pages executable instead, like on Linux.
+        new_protect = PAGE_EXECUTE_READWRITE;
+    } else {
         std::scoped_lock lock{TrapManager::mutex};
 
         if (TrapManager::instance == nullptr) {
             TrapManager::instance = std::make_unique<TrapManager>();
+            TrapManager::is_created = true;
         }
 
-        TrapManager::instance->add_trap(from, to, len);
+        // Temporary, until nothing called while pages are protected can be hooked. While safetyhook has
+        // `VirtualProtect` hooked, `VirtualProtect` runs that hook's trampoline (and a `MidHook`'s stub), which can
+        // share a page with `from`, and protecting it would make the next call fault on this thread forever. Nothing is
+        // written without `run_fn`, so it's skipped then, like before threads were moved out of a destroyed hook's
+        // trampoline.
+        if (!writes && TrapManager::instance->find_trap(vp_start) != nullptr) {
+            return {};
+        }
+
+        TrapManager::instance->trap_pages(pages);
+        ++TrapManager::patching;
+
+        // From here until `stop_patching`, threads that fault in either range wait in the trap handler. It's set before
+        // any page is protected, since a page in both ranges is protected with `to`, and a thread that faults in `from`
+        // there would be resumed in place. It's set under the mutex, so a handler that's already deciding where a
+        // thread goes finishes before anything is patched.
+        TrapManager::held = &held;
     }
 
-    // Make sure we aren't working on a different address in the same memory page on a different thread.
-    std::scoped_lock vp_lock{virtual_protect_mutex};
+    // Call this once the protections are restored. Nothing can be locked while pages are protected, since the lock's
+    // code can be on one of them (e.g. `_Mtx_lock` in msvcp140.dll), and this thread would fault on it forever. The
+    // older traps still describe the code until the patch is done, and a thread the new trap moved couldn't be moved
+    // back if the patch fails, so the new trap only replaces them here, once the patch has succeeded.
+    auto stop_patching = [&](bool succeeded) {
+        if (trapping) {
+            std::scoped_lock lock{TrapManager::mutex};
 
-    DWORD from_protect;
-    DWORD to_protect;
+            if (succeeded) {
+                TrapManager::instance->add_trap(trap, writes ? to : nullptr, writes ? to_size : 0, replaced);
+            }
 
-    VirtualProtect(from, len, new_protect, &from_protect);
-    VirtualProtect(to, len, new_protect, &to_protect);
+            TrapManager::held = nullptr;
+            ++TrapManager::patched;
+            --TrapManager::patching;
+        }
+    };
 
-    if (run_fn) {
+    // Protect `to` first (if it's written): a thread trapped in `from` is moved there, and has to wait until `run_fn`
+    // is done with it.
+    if (auto protected_to = protect_pages(to_pages, new_protect); !protected_to.has_value()) {
+        stop_patching(false);
+        return tl::unexpected{protected_to.error()};
+    }
+
+    if (auto protected_from = protect_pages(from_pages, new_protect); !protected_from.has_value()) {
+        restore_pages(to_pages, to_pages.size());
+        stop_patching(false);
+        return tl::unexpected{protected_from.error()};
+    }
+
+    if (writes) {
         run_fn();
     }
 
-    VirtualProtect(to, len, to_protect, &to_protect);
-    VirtualProtect(from, len, from_protect, &from_protect);
+    restore_pages(from_pages, from_pages.size());
+    restore_pages(to_pages, to_pages.size());
+    stop_patching(true);
+
+    return {};
+}
+
+void forget_traps(uint8_t* address, size_t size) {
+    // Without a `TrapManager` there are no traps. Once it's destroyed, its mutex can be destroyed too.
+    if (!TrapManager::is_created || TrapManager::is_destructed) {
+        return;
+    }
+
+    // Declared before the lock, so the traps it takes are freed after it's released.
+    TrapManager::Traps forgotten{};
+    std::scoped_lock lock{TrapManager::mutex};
+
+    if (TrapManager::instance != nullptr) {
+        TrapManager::instance->extract_traps(address, size, forgotten);
+    }
 }
 
 void fix_ip(ThreadContext thread_ctx, uint8_t* old_ip, uint8_t* new_ip) {
@@ -1540,8 +2274,8 @@ bool is_executable(uint8_t* address) {
 }
 
 UnprotectMemory::~UnprotectMemory() {
-    if (m_address != nullptr) {
-        [[maybe_unused]] auto old_protection = vm_protect(m_address, m_size, m_original_protection);
+    for (const auto& page : m_original_protections) {
+        [[maybe_unused]] auto restored = vm_protect(page.address, page.size, page.protect);
     }
 }
 
@@ -1551,25 +2285,21 @@ UnprotectMemory::UnprotectMemory(UnprotectMemory&& other) noexcept {
 
 UnprotectMemory& UnprotectMemory::operator=(UnprotectMemory&& other) noexcept {
     if (this != &other) {
-        m_address = other.m_address;
-        m_size = other.m_size;
-        m_original_protection = other.m_original_protection;
-        other.m_address = nullptr;
-        other.m_size = 0;
-        other.m_original_protection = 0;
+        m_original_protections = std::move(other.m_original_protections);
+        other.m_original_protections.clear();
     }
 
     return *this;
 }
 
 std::optional<UnprotectMemory> unprotect(uint8_t* address, size_t size) {
-    auto old_protection = vm_protect(address, size, VM_ACCESS_RWX);
+    auto old_protections = vm_protect(address, size, VM_ACCESS_RWX);
 
-    if (!old_protection) {
+    if (!old_protections.has_value()) {
         return std::nullopt;
     }
 
-    return UnprotectMemory{address, size, old_protection.value()};
+    return UnprotectMemory{std::move(old_protections.value())};
 }
 
 } // namespace safetyhook
@@ -1636,11 +2366,11 @@ tl::expected<VmtHook, VmtHook::Error> VmtHook::create(void* object) {
     // Allocate memory for the new VMT.
     auto allocation = Allocator::global()->allocate(size);
 
-    if (!allocation) {
+    if (!allocation.has_value()) {
         return tl::unexpected{Error::bad_allocation(allocation.error())};
     }
 
-    hook.m_new_vmt_allocation = std::make_shared<Allocation>(std::move(*allocation));
+    hook.m_new_vmt_allocation = std::make_shared<Allocation>(std::move(allocation.value()));
     hook.m_new_vmt = reinterpret_cast<uint8_t**>(hook.m_new_vmt_allocation->data());
 
     // Copy RTTI header and virtual method pointers.

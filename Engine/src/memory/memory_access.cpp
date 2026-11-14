@@ -45,7 +45,8 @@ bool SetMemoryAccess(uint8_t* address, size_t size, uint8_t access, uint8_t* old
 
     if (old_access != nullptr)
     {
-        uint32_t os_old_protect = result.value();
+        // SetMemoryAccess reports the first page's previous access, even for a multi-page range.
+        const uint32_t os_old_protect = result->front().protect;
 
 #ifdef PLATFORM_WINDOWS
         if (os_old_protect == PAGE_EXECUTE_READWRITE)

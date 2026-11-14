@@ -35,6 +35,12 @@ has served over 4 million players since Sep 2023.
 
 - [ModSharp](https://docs.modsharp.net/)
 
+## SafetyHook
+
+`Engine/vendors/safetyhook` vendors [cursey/safetyhook at `4abaee2`](https://github.com/cursey/safetyhook/tree/4abaee2ba396426645c490b7f7de637990e9f00a).
+Run `python amalgamate.py --polyfill` in that checkout to regenerate `safetyhook.cpp`
+and `safetyhook.hpp` for C++20 with ModSharp's existing Zydis and `tl::expected`.
+
 ## Community
 
 - [Discord](https://discord.gg/wKarAjHm2G)
