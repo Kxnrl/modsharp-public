@@ -17,6 +17,8 @@
  * along with ModSharp. If not, see <https://www.gnu.org/licenses/>.
  */
 
+#include <cstring>
+
 #include "gamedata.h"
 #include "netmessage.h"
 #include "sdkproxy.h"
@@ -95,17 +97,10 @@ void CServerSideClient::SetLoadedSpawnGroups(const CUtlVector<SpawnGroup_t>& gro
 
     auto& vec = *reinterpret_cast<CUtlVector<SpawnGroup_t>*>(reinterpret_cast<uintptr_t>(this) + offset);
 
-    // Same count is not same contents: when one group is swapped for another the count stays the same,
-    // and returning on count alone would keep the old handle in the client's list.
-    if (vec.Count() == groups.Count())
-    {
-        bool same = true;
-        for (int i = 0; i < groups.Count() && same; i++)
-            same = vec.Find(groups[i]) != vec.InvalidIndex();
-
-        if (same)
-            return;
-    }
+    // Same count is not same contents: a swapped group keeps the count, so compare the handles too.
+    if (vec.Count() == groups.Count()
+        && std::memcmp(vec.Base(), groups.Base(), groups.Count() * sizeof(SpawnGroup_t)) == 0)
+        return;
 
     vec = groups;
 }
