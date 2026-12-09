@@ -17,6 +17,8 @@
  * along with ModSharp. If not, see <https://www.gnu.org/licenses/>.
  */
 
+#include <cstring>
+
 #include "gamedata.h"
 #include "netmessage.h"
 #include "sdkproxy.h"
@@ -95,7 +97,9 @@ void CServerSideClient::SetLoadedSpawnGroups(const CUtlVector<SpawnGroup_t>& gro
 
     auto& vec = *reinterpret_cast<CUtlVector<SpawnGroup_t>*>(reinterpret_cast<uintptr_t>(this) + offset);
 
-    if (vec.Count() == groups.Count())
+    // Same count is not same contents: a swapped group keeps the count, so compare the handles too.
+    if (vec.Count() == groups.Count()
+        && std::memcmp(vec.Base(), groups.Base(), groups.Count() * sizeof(SpawnGroup_t)) == 0)
         return;
 
     vec = groups;
