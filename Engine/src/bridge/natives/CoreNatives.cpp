@@ -276,7 +276,7 @@ static void* InstallVirtualHook(void* vTable, int index, void* hook)
     return vtablehook_hook_direct(vTable, hook, index);
 }
 
-static void LoadSpawnGroup(const char* worldName, const matrix3x4_t& worldOffset, bool blockUntilLoaded)
+static SpawnGroup_t LoadSpawnGroup(const char* worldName, const matrix3x4_t& worldOffset, bool blockUntilLoaded)
 {
     SpawnGroupDesc_t sgd;
     sgd.m_sWorldName        = worldName;
@@ -284,7 +284,12 @@ static void LoadSpawnGroup(const char* worldName, const matrix3x4_t& worldOffset
     sgd.m_sEntityFilterName = "mapload";
     sgd.m_bBlockUntilLoaded = blockUntilLoaded;
 
-    engine->LoadSpawnGroup(&sgd);
+    return engine->LoadSpawnGroup(&sgd);
+}
+
+static void UnloadSpawnGroup(SpawnGroup_t hSpawnGroup)
+{
+    engine->UnloadSpawnGroup(hSpawnGroup, 0);
 }
 
 static uint32_t NativeMakeStringToken(const char* str)
@@ -308,6 +313,7 @@ void Init()
     bridge::CreateNative("Core.FatalError", reinterpret_cast<void*>(EngineError));
     bridge::CreateNative("Core.RejectConnection", reinterpret_cast<void*>(RejectConnection));
     bridge::CreateNative("Core.LoadSpawnGroup", reinterpret_cast<void*>(LoadSpawnGroup));
+    bridge::CreateNative("Core.UnloadSpawnGroup", reinterpret_cast<void*>(UnloadSpawnGroup));
 
     // VEngineServer
     bridge::CreateNative("Engine.ChangeLevel", reinterpret_cast<void*>(ChangeLevel));

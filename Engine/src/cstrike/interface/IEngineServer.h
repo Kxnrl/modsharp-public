@@ -111,10 +111,10 @@ private:
     virtual void IsSplitScreenPlayer()               = 0; // 56
     virtual void GetSplitScreenPlayerAttachToEdict() = 0; // 57
     virtual void GetSplitScreenPlayerForEdict()      = 0; // 58
-    virtual void UnloadSpawnGroup()                  = 0; // 59
 
 public:
-    virtual void LoadSpawnGroup(void* sgd) = 0; // 60
+    virtual void         UnloadSpawnGroup(SpawnGroup_t hSpawnGroup, int unloadOption) = 0; // 59
+    virtual SpawnGroup_t LoadSpawnGroup(void* sgd)                                    = 0; // 60
 
 private:
     virtual void Unknown62()  = 0; // 61
