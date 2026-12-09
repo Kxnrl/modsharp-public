@@ -18,6 +18,7 @@
  */
 
 #include "address.h"
+#include "address_scan.h"
 #include "bridge/forwards/forward.h"
 #include "gamedata.h"
 #include "global.h"
@@ -32,6 +33,7 @@
 #include "cstrike/entity/CBaseEntity.h"
 #include "cstrike/entity/PlayerController.h"
 #include "cstrike/interface/CGameEntitySystem.h"
+#include "cstrike/interface/IMemAlloc.h"
 #include "cstrike/type/CCSScript.h"
 #include "cstrike/type/ScriptValue.h"
 #include "cstrike/type/VProf.h"
@@ -39,10 +41,12 @@
 
 #include <v8.h>
 
+#include <algorithm>
 #include <charconv>
 #include <cmath>
 #include <deque>
 #include <memory>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -700,6 +704,35 @@ BeginMemberHookScope(CCSScript)
     }
 }
 
+BeginMemberHookScope(CCSBaseScript)
+{
+    DeclareMemberDetourHook(Destructor, void, (CCSBaseScript * script))
+    {
+        std::vector<v8::Global<v8::Object>*> leaked;
+
+        const auto collect = [&](const auto& table) {
+            for (auto h = table.FirstHandle(); h != table.InvalidHandle(); h = table.NextHandle(h))
+            {
+                if (auto* global = table.Element(h))
+                    leaked.push_back(global);
+            }
+        };
+
+        collect(script->m_mapEnums);
+        collect(script->m_mapEntityWrappers);
+        collect(script->m_mapObjectWrappers);
+        collect(script->m_mapPrecacheWrappers);
+
+        Destructor(script);
+
+        for (auto* global : leaked)
+        {
+            global->Reset();
+            g_pMemAlloc->Free(global);
+        }
+    }
+}
+
 static CAddress GetInitV8ClassTemplatesAddress()
 {
     auto svr_mod = modules::server;
@@ -786,6 +819,184 @@ static CAddress GetInitV8ClassTemplatesAddress()
     return first_match;
 }
 
+static bool CallsFunction(const CModule::FunctionEntry* range, uintptr_t target)
+{
+    bool found = false;
+
+    ZydisUtility::ScanInstructions(range->start, range->end, [&](uintptr_t ip, const ZydisDecodedInstruction& instr, const ZydisDecodedOperand* operands) {
+        found = instr.mnemonic == ZYDIS_MNEMONIC_CALL && ZydisUtility::ResolveCallTarget(&instr, operands, ip, *modules::server) == target;
+        return found;
+    });
+
+    return found;
+}
+
+static bool CheckBaseScriptDestructorShape(const CModule::FunctionEntry* range, uintptr_t dispose_global)
+{
+    constexpr auto kThisReg = address_scan::kThisReg;
+
+    ZydisRegister        this_reg       = ZYDIS_REGISTER_NONE;
+    bool                 this_clobbered = false;
+    int64_t              arg_lea_disp   = -1;
+    int64_t              arg_load_disp  = -1;
+    std::vector<int64_t> cleanup_disps{};
+    std::vector<int64_t> field_disps{};
+    int                  dispose_calls   = 0;
+    bool                 dispose_context = false;
+
+    ZydisUtility::ScanInstructions(range->start, range->end, [&](uintptr_t ip, const ZydisDecodedInstruction& instr, const ZydisDecodedOperand* operands) {
+        if (instr.mnemonic == ZYDIS_MNEMONIC_CALL)
+        {
+            if (ZydisUtility::ResolveCallTarget(&instr, operands, ip, *modules::server) == dispose_global)
+            {
+                ++dispose_calls;
+                dispose_context = arg_load_disp == 0x28;
+            }
+            else if (arg_lea_disp >= 0)
+            {
+                cleanup_disps.emplace_back(arg_lea_disp);
+            }
+
+            arg_lea_disp  = -1;
+            arg_load_disp = -1;
+            return false;
+        }
+
+        if (this_reg == ZYDIS_REGISTER_NONE)
+        {
+            if (instr.mnemonic == ZYDIS_MNEMONIC_MOV
+                && operands[0].type == ZYDIS_OPERAND_TYPE_REGISTER && operands[0].size == 64
+                && operands[1].type == ZYDIS_OPERAND_TYPE_REGISTER && operands[1].reg.value == kThisReg
+                && address_scan::IsObjectBase(operands[0].reg.value) && operands[0].reg.value != kThisReg)
+                this_reg = operands[0].reg.value;
+
+            return false;
+        }
+
+        if (this_clobbered)
+            return false;
+
+        bool writes_arg  = false;
+        bool writes_this = false;
+
+        for (uint8_t i = 0; i < instr.operand_count_visible; ++i)
+        {
+            const auto& op = operands[i];
+
+            if (address_scan::IsFieldMem(op, this_reg))
+                field_disps.emplace_back(op.mem.disp.value);
+
+            if (op.type != ZYDIS_OPERAND_TYPE_REGISTER || (op.actions & ZYDIS_OPERAND_ACTION_MASK_WRITE) == 0)
+                continue;
+
+            const auto reg = ZydisUtility::GetBaseRegister(op.reg.value);
+            writes_arg |= reg == kThisReg;
+            writes_this |= reg == this_reg;
+        }
+
+        if (writes_arg)
+        {
+            arg_lea_disp  = -1;
+            arg_load_disp = -1;
+
+            if (instr.operand_count_visible >= 2 && address_scan::IsFieldMem(operands[1], this_reg))
+            {
+                if (instr.mnemonic == ZYDIS_MNEMONIC_LEA)
+                    arg_lea_disp = operands[1].mem.disp.value;
+                else if (instr.mnemonic == ZYDIS_MNEMONIC_MOV && operands[0].size == 64)
+                    arg_load_disp = operands[1].mem.disp.value;
+            }
+        }
+
+        this_clobbered = writes_this;
+        return false;
+    });
+
+    if (this_reg == ZYDIS_REGISTER_NONE)
+    {
+        WARN("cs_script: CCSBaseScript destructor never copies 'this' out of the argument register");
+        return false;
+    }
+
+    std::ranges::sort(cleanup_disps);
+    if (cleanup_disps != std::vector<int64_t>{0x50, 0x70, 0xB0})
+    {
+        WARN("cs_script: CCSBaseScript destructor hands %zu tables to cleanup helpers, expected exactly +0x50 / +0x70 / +0xB0",
+             cleanup_disps.size());
+        return false;
+    }
+
+    if (dispose_calls != 1 || !dispose_context)
+    {
+        WARN("cs_script: CCSBaseScript destructor calls DisposeGlobal %d time(s) (context at +0x28: %s), expected once on the context",
+             dispose_calls,
+             dispose_context ? "yes" : "no");
+        return false;
+    }
+
+    for (const int64_t disp : {0xA0, 0xE0, 0x100, 0x120})
+    {
+        if (std::ranges::find(field_disps, disp) == field_disps.end())
+        {
+            WARN("cs_script: CCSBaseScript destructor never touches +0x%llx, the leaked tables have moved", static_cast<uint64_t>(disp));
+            return false;
+        }
+    }
+
+    return true;
+}
+
+static CAddress GetBaseScriptDestructorAddress()
+{
+    const auto svr_mod = modules::server;
+
+    CUtlLeanVector<RuntimeVTableInfo> vtables;
+    svr_mod->FindVtablePartial("CCSBaseScript", &vtables);
+
+    std::vector<const CModule::FunctionEntry*> functions{};
+
+    for (int32_t i = 0; i < vtables.Count(); ++i)
+    {
+        std::string_view name = vtables[i].demangled_name.Get();
+        if (name.starts_with("class "))
+            name.remove_prefix(6);
+
+        if (name != "CCSBaseScript")
+            continue;
+
+        for (const auto* range : address_scan::AnchorFunctions(svr_mod, vtables[i].address))
+        {
+            if (std::ranges::none_of(functions, [&](const auto* r) { return r->start == range->start; }))
+                functions.emplace_back(range);
+        }
+    }
+
+    if (functions.size() != 2)
+    {
+        WARN("cs_script: %zu functions reference the CCSBaseScript vtables, expected only the constructor and destructor", functions.size());
+        return {};
+    }
+
+    const auto context_new    = reinterpret_cast<uintptr_t>(&v8::Context::New);
+    const auto dispose_global = reinterpret_cast<uintptr_t>(&v8::api_internal::DisposeGlobal);
+
+    const bool first_creates  = CallsFunction(functions[0], context_new);
+    const bool second_creates = CallsFunction(functions[1], context_new);
+    if (first_creates == second_creates)
+    {
+        WARN("cs_script: cannot tell the CCSBaseScript destructor from the constructor by v8::Context::New");
+        return {};
+    }
+
+    const auto* destructor = first_creates ? functions[1] : functions[0];
+    if (!CheckBaseScriptDestructorShape(destructor, dispose_global))
+        return {};
+
+    FLOG("Found CCSBaseScript destructor at server+%llx", static_cast<uint64_t>(destructor->start - svr_mod->Base()));
+
+    return destructor->start;
+}
+
 void InstallCSScriptHooks()
 {
     if (!InitV8())
@@ -830,6 +1041,11 @@ void InstallCSScriptHooks()
 
     if (std::uintptr_t resolve_delays; g_pGameData->GetAddress("CCSScript::ResolveDelays", resolve_delays))
         HOOK(CCSScript, ResolveDelays, {.address = reinterpret_cast<void*>(resolve_delays)});
+
+    if (const auto destructor = GetBaseScriptDestructorAddress(); destructor.IsValid())
+        HOOK(CCSBaseScript, Destructor, {.address = destructor});
+    else
+        WARN("cs_script: CCSBaseScript destructor patch not installed, script V8 globals are left to the engine");
 
     auto address = GetInitV8ClassTemplatesAddress();
     if (!address.IsValid())
