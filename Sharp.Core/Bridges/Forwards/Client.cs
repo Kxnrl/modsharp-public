@@ -52,13 +52,29 @@ internal static class Client
 
     public delegate ECommandAction DelegateOnClientConsoleCommand(nint ptr, string command, string? arguments);
 
-    public delegate EHookAction DelegateClientSpeakPre(nint ptr, ulong xuid, uint sectionNumber, nint pVoiceData, int size);
+    public delegate EHookAction DelegateClientSpeakPre(nint ptr,
+        ulong                                               xuid,
+        uint                                                sectionNumber,
+        nint                                                pVoiceData,
+        int                                                 size,
+        VoiceDataFormat_t                                   format,
+        bool                                                hasVoiceLevel,
+        float                                               voiceLevel,
+        nint                                                pPacketOffsets,
+        uint                                                packetOffsetCount,
+        uint                                                numPackets);
 
     public delegate void DelegateClientSpeakPost(nint ptr,
         ulong                                         xuid,
         uint                                          sectionNumber,
         nint                                          pVoiceData,
         int                                           size,
+        VoiceDataFormat_t                             format,
+        bool                                          hasVoiceLevel,
+        float                                         voiceLevel,
+        nint                                          pPacketOffsets,
+        uint                                          packetOffsetCount,
+        uint                                          numPackets,
         EHookAction                                   action);
 
     public delegate void DelegateOnClientQueryConVar(nint ptr,
@@ -204,8 +220,29 @@ internal static class Client
     }
 
     [UnmanagedCallersOnly]
-    public static EHookAction OnClientSpeakPreExport(nint ptr, ulong xuid, uint sectionNumber, nint pVoiceData, int size)
-        => OnClientSpeakPre?.Invoke(ptr, xuid, sectionNumber, pVoiceData, size) ?? EHookAction.Ignored;
+    public static EHookAction OnClientSpeakPreExport(nint ptr,
+        ulong                                             xuid,
+        uint                                              sectionNumber,
+        nint                                              pVoiceData,
+        int                                               size,
+        VoiceDataFormat_t                                 format,
+        bool                                              hasVoiceLevel,
+        float                                             voiceLevel,
+        nint                                              pPacketOffsets,
+        uint                                              packetOffsetCount,
+        uint                                              numPackets)
+        => OnClientSpeakPre?.Invoke(ptr,
+                                    xuid,
+                                    sectionNumber,
+                                    pVoiceData,
+                                    size,
+                                    format,
+                                    hasVoiceLevel,
+                                    voiceLevel,
+                                    pPacketOffsets,
+                                    packetOffsetCount,
+                                    numPackets)
+           ?? EHookAction.Ignored;
 
     [UnmanagedCallersOnly]
     public static void OnClientSpeakPostExport(nint ptr,
@@ -213,8 +250,25 @@ internal static class Client
         uint                                        sectionNumber,
         nint                                        pVoiceData,
         int                                         size,
+        VoiceDataFormat_t                           format,
+        bool                                        hasVoiceLevel,
+        float                                       voiceLevel,
+        nint                                        pPacketOffsets,
+        uint                                        packetOffsetCount,
+        uint                                        numPackets,
         EHookAction                                 action)
-        => OnClientSpeakPost?.Invoke(ptr, xuid, sectionNumber, pVoiceData, size, action);
+        => OnClientSpeakPost?.Invoke(ptr,
+                                     xuid,
+                                     sectionNumber,
+                                     pVoiceData,
+                                     size,
+                                     format,
+                                     hasVoiceLevel,
+                                     voiceLevel,
+                                     pPacketOffsets,
+                                     packetOffsetCount,
+                                     numPackets,
+                                     action);
 
     [UnmanagedCallersOnly]
     public static unsafe void OnClientQueryConVarExport(nint ptr,

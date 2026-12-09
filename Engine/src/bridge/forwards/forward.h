@@ -111,8 +111,8 @@ DECLARE_FORWARD(Client, OnClientStringCommand, ECommandAction, FORWARD_ARG(CServ
 DECLARE_FORWARD(Client, OnClientSayCommand, ECommandAction, FORWARD_ARG(CServerSideClient*, bool, const char*, const char*));
 DECLARE_FORWARD(Client, OnClientCanHear, EHookAction, FORWARD_ARG(CServerSideClient*, CServerSideClient*, bool*));
 DECLARE_FORWARD(Client, OnClientConsoleCommand, ECommandAction, FORWARD_ARG(CServerSideClient*, const char*, const char*));
-DECLARE_FORWARD(Client, OnClientSpeakPre, EHookAction, FORWARD_ARG(CServerSideClient*, uint64_t, uint32_t, const char*, size_t));
-DECLARE_FORWARD(Client, OnClientSpeakPost, void, FORWARD_ARG(CServerSideClient*, uint64_t, uint32_t, const char*, size_t, EHookAction));
+DECLARE_FORWARD(Client, OnClientSpeakPre, EHookAction, FORWARD_ARG(CServerSideClient*, uint64_t, uint32_t, const char*, size_t, int32_t, bool, float, const uint32_t*, uint32_t, uint32_t));
+DECLARE_FORWARD(Client, OnClientSpeakPost, void, FORWARD_ARG(CServerSideClient*, uint64_t, uint32_t, const char*, size_t, int32_t, bool, float, const uint32_t*, uint32_t, uint32_t, EHookAction));
 DECLARE_FORWARD(Client, OnClientQueryConVar, void, FORWARD_ARG(CServerSideClient*, int32_t, int32_t, const char*, const char*));
 
 // Player

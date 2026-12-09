@@ -47,6 +47,7 @@
 #include <safetyhook.hpp>
 
 #include <algorithm>
+#include <cmath>
 #include <limits>
 #include <random>
 #include <string>
@@ -524,7 +525,7 @@ BeginMemberHookScope(CServerSideClient)
         if (!pClient || !pVoiceData || pClient->IsFakeClient())
             return false;
 
-        const auto msg = static_cast<const CCLCMsg_VoiceData*>(pVoiceData->AsProto());
+        const auto msg = static_cast<CCLCMsg_VoiceData*>(pVoiceData->AsProto());
         if (!msg || !msg->has_audio())
             return false;
 
@@ -567,17 +568,37 @@ BeginMemberHookScope(CServerSideClient)
             return ms_voice_lag_should_kick->GetValue<bool>() ? false : true;
         }
 
-        const auto action = forwards::OnClientSpeakPre->Invoke(pClient, xuid, sectionNumber, voiceDataPtr, voiceDataSize);
+        const auto format         = audio.format();
+        const auto hasVoiceLevel  = audio.has_voice_level();
+        auto       voiceLevel     = audio.voice_level();
+        const auto pPacketOffsets = packetOffsets != 0 ? audio.packet_offsets().data() : nullptr;
+
+        const auto action = forwards::OnClientSpeakPre->Invoke(pClient, xuid, sectionNumber, voiceDataPtr, voiceDataSize, format, hasVoiceLevel, voiceLevel, pPacketOffsets, packetOffsets, numPackets);
         if (action == EHookAction::SkipCallReturnOverride)
         {
-            forwards::OnClientSpeakPost->Invoke(pClient, xuid, sectionNumber, voiceDataPtr, voiceDataSize, action);
+            forwards::OnClientSpeakPost->Invoke(pClient, xuid, sectionNumber, voiceDataPtr, voiceDataSize, format, hasVoiceLevel, voiceLevel, pPacketOffsets, packetOffsets, numPackets, action);
             return true;
         }
 
         if (action == EHookAction::Ignored)
         {
+            if (format == VOICEDATA_FORMAT_OPUS && hasVoiceLevel)
+            {
+                if (!std::isfinite(voiceLevel))
+                {
+                    forwards::OnClientSpeakPost->Invoke(pClient, xuid, sectionNumber, voiceDataPtr, voiceDataSize, format, hasVoiceLevel, voiceLevel, pPacketOffsets, packetOffsets, numPackets, EHookAction::SkipCallReturnOverride);
+                    return true;
+                }
+
+                if (voiceLevel > 0.0f)
+                {
+                    voiceLevel = 0.0f;
+                    msg->mutable_audio()->set_voice_level(voiceLevel);
+                }
+            }
+
             const auto result = CLCMsg_VoiceData(pClient, pVoiceData);
-            forwards::OnClientSpeakPost->Invoke(pClient, xuid, sectionNumber, voiceDataPtr, voiceDataSize, action);
+            forwards::OnClientSpeakPost->Invoke(pClient, xuid, sectionNumber, voiceDataPtr, voiceDataSize, format, hasVoiceLevel, voiceLevel, pPacketOffsets, packetOffsets, numPackets, action);
             return result;
         }
 
