@@ -27,6 +27,7 @@ using System.Text;
 using Microsoft.Extensions.Logging;
 using Sharp.Core.Bridges.Natives;
 using Sharp.Core.GameEntities;
+using Sharp.Core.GameObjects;
 using Sharp.Core.Objects;
 using Sharp.Shared.Enums;
 using Sharp.Shared.GameEntities;
@@ -313,7 +314,11 @@ internal sealed class ScriptManager : ICoreScriptManager
             ScriptValueType.Entity => BaseEntity.Create(Entity.FindByEHandle(value.Entity)) is { } entity
                 ? new ScriptReturnValue(entity)
                 : null,
-            _ => null,
+            ScriptValueType.WeaponData => WeaponData.Create(value.WeaponData) is { } data
+                ? new ScriptReturnValue(data)
+                : null,
+            ScriptValueType.Precache => new ScriptReturnValue(new ScriptPrecache(value.SpawnGroup)),
+            _                        => null,
         };
 
     private static unsafe void WriteReturn(ScriptReturnValue? result, ScriptValue* ret)
@@ -351,6 +356,16 @@ internal sealed class ScriptManager : ICoreScriptManager
             case ScriptValueType.Entity when value.Entity is { } entity:
                 ret->Type   = ScriptValueType.Entity;
                 ret->Entity = entity.Handle.GetValue();
+
+                break;
+            case ScriptValueType.WeaponData when value.WeaponData is { } data:
+                ret->Type       = ScriptValueType.WeaponData;
+                ret->WeaponData = data.GetAbsPtr();
+
+                break;
+            case ScriptValueType.Precache when value.Precache is { } precache:
+                ret->Type       = ScriptValueType.Precache;
+                ret->SpawnGroup = precache.SpawnGroup;
 
                 break;
             case ScriptValueType.Object when value.Handle is { } objectHandle:
@@ -440,6 +455,17 @@ internal sealed class ScriptManager : ICoreScriptManager
                 {
                     Type = ScriptValueType.Entity, Entity = arg.AsEntity?.Handle.GetValue() ?? uint.MaxValue,
                 };
+
+                break;
+            case ScriptValueType.WeaponData:
+                nodes[index++] = new ScriptValue
+                {
+                    Type = ScriptValueType.WeaponData, WeaponData = arg.AsWeaponData?.GetAbsPtr() ?? 0,
+                };
+
+                break;
+            case ScriptValueType.Precache:
+                nodes[index++] = new ScriptValue { Type = ScriptValueType.Precache, SpawnGroup = arg.AsPrecache.SpawnGroup };
 
                 break;
             case ScriptValueType.String:

@@ -53,7 +53,7 @@ public interface IScriptCallback : IContextObject, IDisposable
     ///     Invoke this callback on the main (script) thread, passing <paramref name="args" /> in order.
     /// </summary>
     /// <returns>
-    ///     The JS return value (scalar / string / vector / entity) <br />
+    ///     The JS return value (scalar / string / vector / entity / CSWeaponData / CSPrecache) <br />
     ///     <see langword="null" /> -> null/undefined/void
     /// </returns>
     /// <exception cref="System.InvalidOperationException"> !IsAvailable / Not game thread</exception>

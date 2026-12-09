@@ -26,6 +26,8 @@
 #include <cstddef>
 #include <cstdint>
 
+class CCSWeaponBaseVData;
+
 // Mirror of Sharp.Shared.Types.ScriptValue (C#). The byte layout MUST match:
 //   type    @ 0x00 (int32)
 //   payload @ 0x08 (union; 8-byte aligned because double/pointer are present)
@@ -33,15 +35,17 @@
 // Always passed across the C#<->C++ boundary by pointer (never by value), like CVValue_t.
 enum class ScriptValueType : int32_t
 {
-    Null   = 0,
-    Bool   = 1,
-    Number = 2,
-    String = 3,
-    Entity = 4,
-    Vector = 5,
-    Object = 6,  // handle = index into the per-call V8 handle table (a live JS object)
-    Array  = 7,  // handle = index into the per-call V8 handle table (a live JS array)
-    Error  = -1, // wire-only sentinel: a thrown error (str = message), not a value; outside the value range
+    Null       = 0,
+    Bool       = 1,
+    Number     = 2,
+    String     = 3,
+    Entity     = 4,
+    Vector     = 5,
+    Object     = 6, // handle = index into the per-call V8 handle table (a live JS object)
+    Array      = 7, // handle = index into the per-call V8 handle table (a live JS array)
+    WeaponData = 8,
+    Precache   = 9,
+    Error      = -1, // wire-only sentinel: a thrown error (str = message), not a value; outside the value range
 };
 
 struct ScriptValue
@@ -50,12 +54,14 @@ struct ScriptValue
 
     union // 0x08
     {
-        bool        b;
-        double      number;
-        const char* str;    // UTF8; for JS->C# args valid only during the call
-        uint32_t    entity; // packed CEntityHandle value
-        uint32_t    handle; // Object/Array: index into the per-call V8 handle table
-        float       vec[3]; // mirrors C# Vector (3x float)
+        bool                b;
+        double              number;
+        const char*         str;    // UTF8; for JS->C# args valid only during the call
+        uint32_t            entity; // packed CEntityHandle value
+        uint32_t            handle; // Object/Array: index into the per-call V8 handle table
+        float               vec[3]; // mirrors C# Vector (3x float)
+        CCSWeaponBaseVData* weaponData;
+        uint32_t            spawnGroup;
     };
 
     ScriptValue() = delete;

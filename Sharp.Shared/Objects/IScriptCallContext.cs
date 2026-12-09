@@ -22,6 +22,7 @@ using System.Diagnostics.CodeAnalysis;
 using Sharp.Shared.CStrike;
 using Sharp.Shared.Enums;
 using Sharp.Shared.GameEntities;
+using Sharp.Shared.GameObjects;
 using Sharp.Shared.Types;
 
 namespace Sharp.Shared.Objects;
@@ -39,13 +40,28 @@ public interface IScriptCallContext : IContextObject, IDisposable
     ///     (always equal to <see cref="Script" />).<br />type==2 (entity) → handle;<br />
     ///     type==1 (script) → current-script.
     ///     <para>
-    ///         <b>Why nullable (a normal dispatch is always non-null; the three edge cases below return null):</b><br />
+    ///         <b>Why nullable (the four cases below return null):</b><br />
     ///         ① <b>Entity already removed</b>: a script-side use-after-remove, legitimately reachable.<br />
     ///         ② <b>Foreign this call</b>: <c>Class.prototype.M.call({}, …)</c> <br />
-    ///         ③ <b>Degenerate</b>: info is null (does not happen on a normal dispatch), or the current-script getter did not resolve at startup.
+    ///         ③ <b>Degenerate</b>: info is null (does not happen on a normal dispatch), or the current-script getter did not
+    ///         resolve at startup.<br />
+    ///         ④ <b>Method on a non-entity object</b>: the receiver is a <c>CSWeaponData</c> / <c>CSPrecache</c>; read it from
+    ///         <see cref="ThisWeaponData" /> / <see cref="ThisPrecache" /> instead.
     ///     </para>
     /// </summary>
     IBaseEntity? Caller { get; }
+
+    /// <summary>
+    ///     Type of the receiver (V8's This): <see cref="ScriptValueType.Entity" /> for an entity-class method (the entity
+    ///     is <see cref="Caller" />), <see cref="ScriptValueType.WeaponData" /> for <c>CSWeaponData</c>,
+    ///     <see cref="ScriptValueType.Precache" /> for <c>CSPrecache</c>; <see cref="ScriptValueType.Null" /> for the
+    ///     singletons (<c>Instance</c>, <c>Console</c>, <c>GameRules</c>, <c>Entities</c>) and for a foreign this.
+    /// </summary>
+    ScriptValueType ThisType { get; }
+
+    IWeaponData? ThisWeaponData { get; }
+
+    ScriptPrecache? ThisPrecache { get; }
 
     int ArgCount { get; }
 
@@ -60,6 +76,10 @@ public interface IScriptCallContext : IContextObject, IDisposable
     Vector? GetVector(int index);
 
     IBaseEntity? GetEntity(int index);
+
+    IWeaponData? GetWeaponData(int index);
+
+    ScriptPrecache? GetPrecache(int index);
 
     IScriptCallback? GetFunction(int index);
 
@@ -117,11 +137,17 @@ public interface IScriptCallContext : IContextObject, IDisposable
 
     void SetArg(int index, IBaseEntity value);
 
+    void SetArg(int index, IWeaponData value);
+
+    void SetArg(int index, ScriptPrecache value);
+
     void SetArg(int index, ScriptObject value);
 
     void SetArg(int index, ScriptArray value);
 
     IBaseEntity? ResolveEntity(in ScriptValue value);
+
+    IWeaponData? ResolveWeaponData(in ScriptValue value);
 
     /// <summary>
     ///     Raise a JS <c>Error</c> in the calling script, with <paramref name="message" /> as the message.<br />

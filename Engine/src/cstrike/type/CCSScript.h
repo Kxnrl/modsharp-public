@@ -76,6 +76,20 @@ struct ScriptObjectWrapperHashFunctor
     unsigned int operator()(uint32_t key) const { return key; }
 };
 
+// m_mapPrecacheWrappers hashes its 4-byte key with the MurmurHash3 fmix32 finalizer.
+struct ScriptPrecacheWrapperHashFunctor
+{
+    unsigned int operator()(uint32_t key) const
+    {
+        key ^= key >> 16;
+        key *= 0x85EBCA6B;
+        key ^= key >> 13;
+        key *= 0xC2B2AE35;
+        key ^= key >> 16;
+        return key;
+    }
+};
+
 // CCSBaseScript — base class for cs_script entity scripts.
 //
 // Inherits: IEntityListener (vtable +0x00), CUtlAutoList<CCSBaseScript> (vtable +0x08)
@@ -121,7 +135,8 @@ public:
     // as a dword, not a pointer, and uses it unhashed.
     CUtlHashtable<uint32_t, v8::Global<v8::Object>*, ScriptObjectWrapperHashFunctor> m_mapObjectWrappers; // 0xF0
 
-    uint8_t m_Pad_272[32]; // 0x110
+    // Spawn group handle → wrapped V8 object (cached CSPrecache wrappers)
+    CUtlHashtable<uint32_t, v8::Global<v8::Object>*, ScriptPrecacheWrapperHashFunctor> m_mapPrecacheWrappers; // 0x110
 };
 
 static_assert(offsetof(CCSBaseScript, m_AutoListNode) == 0x08);
@@ -135,6 +150,7 @@ static_assert(offsetof(CCSBaseScript, m_mapEnums) == 0x90);
 static_assert(offsetof(CCSBaseScript, m_mapCallbacks) == 0xB0);
 static_assert(offsetof(CCSBaseScript, m_mapEntityWrappers) == 0xD0);
 static_assert(offsetof(CCSBaseScript, m_mapObjectWrappers) == 0xF0);
+static_assert(offsetof(CCSBaseScript, m_mapPrecacheWrappers) == 0x110);
 
 // Offsets alone are not enough: a field can sit at the right offset and still be
 // read at the wrong width (m_nScriptIndex was declared uint64_t while the engine

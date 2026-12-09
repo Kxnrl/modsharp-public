@@ -56,7 +56,8 @@ public interface IScriptManager
     /// <summary>
     ///     Read a variable by name from a running <c>point_script</c>; reaches module-scope top-level
     ///     <c>let</c>/<c>const</c>/<c>var</c>. A dotted path (<c>obj.field.sub</c>) walks properties from a
-    ///     module-scope object. Object/array values report as <see langword="null" />.
+    ///     module-scope object. Object/array values report as <see langword="null" />, except <c>CSWeaponData</c> /
+    ///     <c>CSPrecache</c>.
     /// </summary>
     /// <returns><see langword="false" /> when the name is not resolved.</returns>
     /// <exception cref="InvalidOperationException">not called on the game thread.</exception>

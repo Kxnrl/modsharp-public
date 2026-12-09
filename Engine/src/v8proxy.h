@@ -71,6 +71,8 @@ enum class ScriptWrapperType : int32_t
 {
     ScriptObject = 1,
     Entity       = 2,
+    WeaponData   = 3,
+    Precache     = 4,
 };
 
 struct ScriptWrapper
@@ -81,11 +83,13 @@ struct ScriptWrapper
     {
         void*     object; // ScriptObject → CCSBaseScript*
         EHandle_t handle; // Entity       → entity handle
+        uint32_t  id;     // WeaponData   → vdata +0x0C; Precache → spawn group handle
     };
 };
 
 static_assert(offsetof(ScriptWrapper, object) == 0x08);
 static_assert(offsetof(ScriptWrapper, handle) == 0x08);
+static_assert(offsetof(ScriptWrapper, id) == 0x08);
 
 // Only the field count is checked; callers must still validate the type tag / payload.
 const ScriptWrapper* GetWrapperFromThis(const v8::FunctionCallbackInfo<v8::Value>& info);
@@ -106,6 +110,8 @@ bool ResolveObjectHandle(uint32_t handle, v8::Local<v8::Object>& out);
 bool ResolveArrayHandle(uint32_t handle, v8::Local<v8::Array>& out);
 
 v8::Local<v8::Value> ScriptToV8Value(v8::Isolate* isolate, v8::Local<v8::Context> ctx, const ScriptValue& v);
+
+void MarshalScriptThis(const v8::FunctionCallbackInfo<v8::Value>& info, ScriptValue& out);
 
 // ------------------------------------------------------------
 // Engine entry points + version gate. InitV8 resolves the entry points itself and returns false on any

@@ -20,6 +20,7 @@
 using System;
 using Sharp.Shared.Enums;
 using Sharp.Shared.GameEntities;
+using Sharp.Shared.GameObjects;
 using Sharp.Shared.Helpers;
 using Sharp.Shared.Objects;
 using Sharp.Shared.Utilities;
@@ -144,6 +145,30 @@ public readonly unsafe struct ScriptArray
         };
     }
 
+    public IWeaponData? GetWeaponData(int index)
+    {
+        var sv = Context.ArrGet(Handle, index);
+
+        return sv.Type switch
+        {
+            ScriptValueType.WeaponData => Context.ResolveWeaponData(in sv),
+            ScriptValueType.Null       => null,
+            _                          => throw Mismatch(index, ScriptValueType.WeaponData, sv.Type),
+        };
+    }
+
+    public ScriptPrecache? GetPrecache(int index)
+    {
+        var sv = Context.ArrGet(Handle, index);
+
+        return sv.Type switch
+        {
+            ScriptValueType.Precache => new ScriptPrecache(sv.SpawnGroup),
+            ScriptValueType.Null     => null,
+            _                        => throw Mismatch(index, ScriptValueType.Precache, sv.Type),
+        };
+    }
+
     public ScriptObject? GetObject(int index)
     {
         var sv = Context.ArrGet(Handle, index);
@@ -190,6 +215,12 @@ public readonly unsafe struct ScriptArray
     public ScriptArray SetEntity(int index, IBaseEntity value)
         => Set(index, new ScriptValue { Type = ScriptValueType.Entity, Entity = value.Handle.GetValue() });
 
+    public ScriptArray SetWeaponData(int index, IWeaponData value)
+        => Set(index, new ScriptValue { Type = ScriptValueType.WeaponData, WeaponData = value.GetAbsPtr() });
+
+    public ScriptArray SetPrecache(int index, ScriptPrecache value)
+        => Set(index, new ScriptValue { Type = ScriptValueType.Precache, SpawnGroup = value.SpawnGroup });
+
     public ScriptArray SetObject(int index, ScriptObject value)
         => Set(index, new ScriptValue { Type = ScriptValueType.Object, Handle = value.Handle });
 
@@ -214,6 +245,12 @@ public readonly unsafe struct ScriptArray
     public ScriptArray PushEntity(IBaseEntity value)
         => Push(new ScriptValue { Type = ScriptValueType.Entity, Entity = value.Handle.GetValue() });
 
+    public ScriptArray PushWeaponData(IWeaponData value)
+        => Push(new ScriptValue { Type = ScriptValueType.WeaponData, WeaponData = value.GetAbsPtr() });
+
+    public ScriptArray PushPrecache(ScriptPrecache value)
+        => Push(new ScriptValue { Type = ScriptValueType.Precache, SpawnGroup = value.SpawnGroup });
+
     public ScriptArray PushObject(ScriptObject value)
         => Push(new ScriptValue { Type = ScriptValueType.Object, Handle = value.Handle });
 
@@ -237,6 +274,12 @@ public readonly unsafe struct ScriptArray
 
     public bool InsertEntity(int index, IBaseEntity value)
         => Insert(index, new ScriptValue { Type = ScriptValueType.Entity, Entity = value.Handle.GetValue() });
+
+    public bool InsertWeaponData(int index, IWeaponData value)
+        => Insert(index, new ScriptValue { Type = ScriptValueType.WeaponData, WeaponData = value.GetAbsPtr() });
+
+    public bool InsertPrecache(int index, ScriptPrecache value)
+        => Insert(index, new ScriptValue { Type = ScriptValueType.Precache, SpawnGroup = value.SpawnGroup });
 
     public bool InsertObject(int index, ScriptObject value)
         => Insert(index, new ScriptValue { Type = ScriptValueType.Object, Handle = value.Handle });

@@ -21,6 +21,7 @@ using System;
 using System.Collections.Generic;
 using Sharp.Shared.Enums;
 using Sharp.Shared.GameEntities;
+using Sharp.Shared.GameObjects;
 using Sharp.Shared.Helpers;
 using Sharp.Shared.Objects;
 using Sharp.Shared.Utilities;
@@ -162,6 +163,30 @@ public readonly unsafe struct ScriptObject
         };
     }
 
+    public IWeaponData? GetWeaponData(string key)
+    {
+        var sv = Context.ObjGet(Handle, key);
+
+        return sv.Type switch
+        {
+            ScriptValueType.WeaponData => Context.ResolveWeaponData(in sv),
+            ScriptValueType.Null       => null,
+            _                          => throw Mismatch(key, ScriptValueType.WeaponData, sv.Type),
+        };
+    }
+
+    public ScriptPrecache? GetPrecache(string key)
+    {
+        var sv = Context.ObjGet(Handle, key);
+
+        return sv.Type switch
+        {
+            ScriptValueType.Precache => new ScriptPrecache(sv.SpawnGroup),
+            ScriptValueType.Null     => null,
+            _                        => throw Mismatch(key, ScriptValueType.Precache, sv.Type),
+        };
+    }
+
     public ScriptObject? GetObject(string key)
     {
         var sv = Context.ObjGet(Handle, key);
@@ -233,6 +258,22 @@ public readonly unsafe struct ScriptObject
     public ScriptObject SetEntity(string key, IBaseEntity value)
     {
         var sv = new ScriptValue { Type = ScriptValueType.Entity, Entity = value.Handle.GetValue() };
+        Context.ObjSet(Handle, key, in sv);
+
+        return this;
+    }
+
+    public ScriptObject SetWeaponData(string key, IWeaponData value)
+    {
+        var sv = new ScriptValue { Type = ScriptValueType.WeaponData, WeaponData = value.GetAbsPtr() };
+        Context.ObjSet(Handle, key, in sv);
+
+        return this;
+    }
+
+    public ScriptObject SetPrecache(string key, ScriptPrecache value)
+    {
+        var sv = new ScriptValue { Type = ScriptValueType.Precache, SpawnGroup = value.SpawnGroup };
         Context.ObjSet(Handle, key, in sv);
 
         return this;

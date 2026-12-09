@@ -43,6 +43,16 @@ public enum ScriptValueType
     Array = 7,
 
     /// <summary>
+    ///     <see cref="ScriptValue.WeaponData" /> is a <c>CCSWeaponBaseVData</c> pointer.
+    /// </summary>
+    WeaponData = 8,
+
+    /// <summary>
+    ///     <see cref="ScriptValue.SpawnGroup" /> is the spawn group handle of a <c>CSPrecache</c>.
+    /// </summary>
+    Precache = 9,
+
+    /// <summary>
     ///     Used when raising ThrowError; do not use this unless you know what you are doing.<br />
     ///     Wire-only sentinel: a thrown error (not any value type), hence -1 outside the value range.
     /// </summary>

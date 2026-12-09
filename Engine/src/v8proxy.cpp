@@ -124,22 +124,19 @@ bool V8ToVector(v8::Local<v8::Context> ctx, v8::Local<v8::Value> val, Vector& ou
     return true;
 }
 
-static bool TryGetEntityHandle(v8::Local<v8::Value> val, EHandle_t& out)
+static const ScriptWrapper* TryGetScriptWrapper(v8::Local<v8::Value> val)
 {
     if (val.IsEmpty() || !val->IsObject())
-        return false;
+        return nullptr;
 
     auto obj = val.As<v8::Object>();
     if (obj->InternalFieldCount() != 3)
-        return false;
+        return nullptr;
 
-    const auto* wrapper = static_cast<const ScriptWrapper*>(obj->GetAlignedPointerFromInternalField(1));
-    if (wrapper == nullptr || wrapper->type != static_cast<int32_t>(ScriptWrapperType::Entity))
-        return false;
-
-    out = wrapper->handle;
-    return true;
+    return static_cast<const ScriptWrapper*>(obj->GetAlignedPointerFromInternalField(1));
 }
+
+static bool WrapperToScript(const ScriptWrapper* wrapper, ScriptValue& out);
 
 void V8ValueToScript(v8::Isolate* isolate, v8::Local<v8::Context> ctx, v8::Local<v8::Value> val, ScriptValue& out, char* strBuf, int strBufSize)
 {
@@ -191,13 +188,8 @@ void V8ValueToScript(v8::Isolate* isolate, v8::Local<v8::Context> ctx, v8::Local
         return;
     }
 
-    EHandle_t handle;
-    if (TryGetEntityHandle(val, handle))
-    {
-        out.type   = ScriptValueType::Entity;
-        out.entity = handle;
+    if (const auto* wrapper = TryGetScriptWrapper(val); wrapper != nullptr && WrapperToScript(wrapper, out))
         return;
-    }
 
     // Arrays are ALWAYS Array handles — a JS array is never a Vector (Valve's Vector is the object
     // {x,y,z}). Checked before the Vector probe so a numeric array round-trips as an Array.
@@ -252,20 +244,25 @@ bool ResolveArrayHandle(uint32_t handle, v8::Local<v8::Array>& out)
 // hidden pointer (first arg); the Itanium ABI returns the single pointer member in rax (the
 // dispatcher does `return factory(&symbol, entity)`).
 #ifdef PLATFORM_WINDOWS
-using ScriptEntityWrapperFn = v8::Object** (*)(v8::Object** out, const char** className, CBaseEntity* entity);
+using ScriptEntityWrapperFn     = v8::Object** (*)(v8::Object** out, const char** className, CBaseEntity* entity);
+using ScriptWeaponDataWrapperFn = v8::Object** (*)(v8::Object** out, const char** className, CCSWeaponBaseVData* data);
 #else
-using ScriptEntityWrapperFn = v8::Object* (*)(const char** className, CBaseEntity* entity);
+using ScriptEntityWrapperFn     = v8::Object* (*)(const char** className, CBaseEntity* entity);
+using ScriptWeaponDataWrapperFn = v8::Object* (*)(const char** className, CCSWeaponBaseVData* data);
 #endif
-using GetCurrentScriptFn = CBaseEntity* (*)();
-using ScriptStackPushFn  = void (*)(void* scriptSubObject);
-using ScriptStackPopFn   = void (*)();
-using MakeGlobalSymbolFn = const char* (*)(const char* name);
+using ScriptWeaponDataResolveFn = void* (*)(const ScriptWrapper* wrapper);
+using GetCurrentScriptFn        = CBaseEntity* (*)();
+using ScriptStackPushFn         = void (*)(void* scriptSubObject);
+using ScriptStackPopFn          = void (*)();
+using MakeGlobalSymbolFn        = const char* (*)(const char* name);
 
-static ScriptEntityWrapperFn s_CreateEntityWrapper = nullptr;
-static GetCurrentScriptFn    s_GetCurrentScript    = nullptr;
-static ScriptStackPushFn     s_ScriptStackPush     = nullptr;
-static ScriptStackPopFn      s_ScriptStackPop      = nullptr;
-static MakeGlobalSymbolFn    s_MakeGlobalSymbol    = nullptr;
+static ScriptEntityWrapperFn     s_CreateEntityWrapper     = nullptr;
+static ScriptWeaponDataWrapperFn s_CreateWeaponDataWrapper = nullptr;
+static ScriptWeaponDataResolveFn s_ResolveWeaponData       = nullptr;
+static GetCurrentScriptFn        s_GetCurrentScript        = nullptr;
+static ScriptStackPushFn         s_ScriptStackPush         = nullptr;
+static ScriptStackPopFn          s_ScriptStackPop          = nullptr;
+static MakeGlobalSymbolFn        s_MakeGlobalSymbol        = nullptr;
 
 const char* InternGlobalSymbol(const char* name)
 {
@@ -273,6 +270,44 @@ const char* InternGlobalSymbol(const char* name)
         return nullptr;
 
     return s_MakeGlobalSymbol(name);
+}
+
+static CCSWeaponBaseVData* ResolveWeaponData(const ScriptWrapper* wrapper)
+{
+    auto* data = s_ResolveWeaponData(wrapper);
+    if (data == nullptr || !modules::server->IsPointerDerivedFrom(data, "CCSWeaponBaseVData"))
+        return nullptr;
+
+    return static_cast<CCSWeaponBaseVData*>(data);
+}
+
+static bool WrapperToScript(const ScriptWrapper* wrapper, ScriptValue& out)
+{
+    switch (static_cast<ScriptWrapperType>(wrapper->type))
+    {
+    case ScriptWrapperType::Entity:
+        out.type   = ScriptValueType::Entity;
+        out.entity = wrapper->handle;
+        return true;
+    case ScriptWrapperType::WeaponData:
+        out.weaponData = ResolveWeaponData(wrapper);
+        out.type       = out.weaponData != nullptr ? ScriptValueType::WeaponData : ScriptValueType::Null;
+        return true;
+    case ScriptWrapperType::Precache:
+        out.type       = ScriptValueType::Precache;
+        out.spawnGroup = wrapper->id;
+        return true;
+    default:
+        return false;
+    }
+}
+
+void MarshalScriptThis(const v8::FunctionCallbackInfo<v8::Value>& info, ScriptValue& out)
+{
+    out.type = ScriptValueType::Null;
+
+    if (const auto* wrapper = GetWrapperFromThis(info); wrapper != nullptr)
+        WrapperToScript(wrapper, out);
 }
 
 // The point_script's CCSScript_EntityScript is COMPOSED into the entity at a fixed offset. It is NOT a
@@ -409,6 +444,167 @@ static uintptr_t GetCreateEntityWrapperAddress()
 #endif
 
     return 0;
+}
+
+#ifdef PLATFORM_WINDOWS
+static constexpr ZydisRegister kFirstArgRegister = ZYDIS_REGISTER_RCX;
+#else
+static constexpr ZydisRegister kFirstArgRegister = ZYDIS_REGISTER_RDI;
+#endif
+
+static uintptr_t PickUniqueTopVote(const std::unordered_map<uintptr_t, int>& votes)
+{
+    uintptr_t best = 0;
+    int       n    = 0;
+    bool      tied = false;
+    for (const auto& [addr, count] : votes)
+    {
+        if (count > n)
+        {
+            best = addr;
+            n    = count;
+            tied = false;
+        }
+        else if (count == n)
+        {
+            tied = true;
+        }
+    }
+    return tied ? 0 : best;
+}
+
+static uintptr_t ResolveCallOrTailJump(CModule* mod, uintptr_t rangeStart, uintptr_t rangeEnd, uintptr_t ip,
+                                       const ZydisDecodedInstruction& instr, const ZydisDecodedOperand* operands)
+{
+    if (instr.mnemonic == ZYDIS_MNEMONIC_CALL)
+        return ZydisUtility::ResolveCallTarget(&instr, operands, ip, *mod);
+
+    if (instr.mnemonic == ZYDIS_MNEMONIC_JMP && operands[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE)
+    {
+        if (const auto jmp = ZydisUtility::GetAbsoluteAddress(instr, operands[0], ip);
+            jmp != 0 && (jmp < rangeStart || jmp >= rangeEnd))
+            return jmp;
+    }
+
+    return 0;
+}
+
+static bool IsWeaponDataResolver(uintptr_t fn)
+{
+    bool match = false;
+    ZydisUtility::ScanInstructions(fn, fn + ZYDIS_MAX_INSTRUCTION_LENGTH,
+                                   [&](uintptr_t, const ZydisDecodedInstruction& instr, const ZydisDecodedOperand* operands) {
+                                       match = instr.mnemonic == ZYDIS_MNEMONIC_CMP
+                                               && operands[0].type == ZYDIS_OPERAND_TYPE_MEMORY && operands[0].size == 32
+                                               && operands[0].mem.base == kFirstArgRegister
+                                               && operands[0].mem.index == ZYDIS_REGISTER_NONE && operands[0].mem.disp.value == 0
+                                               && operands[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE && operands[1].imm.value.u == 3;
+                                       return true;
+                                   });
+    return match;
+}
+
+static bool IsWeaponDataWrapperFactory(CModule* mod, uintptr_t fn)
+{
+    const auto* range = mod->GetFunctionRange(fn);
+    if (range == nullptr)
+        return false;
+
+    bool match = false;
+    ZydisUtility::ScanInstructions(range->start, range->end,
+                                   [&](uintptr_t, const ZydisDecodedInstruction& instr, const ZydisDecodedOperand* operands) {
+                                       match = instr.mnemonic == ZYDIS_MNEMONIC_MOV
+                                               && operands[0].type == ZYDIS_OPERAND_TYPE_MEMORY && operands[0].size == 32
+                                               && operands[0].mem.base != ZYDIS_REGISTER_NONE && operands[0].mem.base != ZYDIS_REGISTER_RIP
+                                               && operands[0].mem.index == ZYDIS_REGISTER_NONE && operands[0].mem.disp.value == 0
+                                               && operands[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE && operands[1].imm.value.u == 3;
+                                       return match;
+                                   });
+    return match;
+}
+
+static uintptr_t GetResolveWeaponDataAddress()
+{
+    auto* mod = modules::server;
+
+    std::unordered_map<uintptr_t, int> votes;
+    for (const auto fn : mod->FindAllFunctionsFromStringRefs({"CSWeaponData"}))
+    {
+        const auto* range = mod->GetFunctionRange(fn);
+        if (range == nullptr)
+            continue;
+
+        ZydisUtility::ScanInstructions(range->start, range->end,
+                                       [&](uintptr_t ip, const ZydisDecodedInstruction& instr, const ZydisDecodedOperand* operands) {
+                                           if (const auto target = ResolveCallOrTailJump(mod, range->start, range->end, ip, instr, operands);
+                                               target != 0 && mod->IsInModule(target) && IsWeaponDataResolver(target))
+                                               ++votes[target];
+
+                                           return false;
+                                       });
+    }
+
+    const auto resolver = PickUniqueTopVote(votes);
+    if (resolver != 0)
+        FLOG("Found cs_script CSWeaponData resolver at server+%llx (%zu candidates)",
+             static_cast<uint64_t>(resolver - mod->Base()),
+             votes.size());
+
+    return resolver;
+}
+
+static uintptr_t GetCreateWeaponDataWrapperAddress()
+{
+    auto* mod = modules::server;
+
+    const uintptr_t className = mod->FindString("CSWeaponData", false, true);
+    if (className == 0)
+        return 0;
+
+    std::unordered_map<uintptr_t, int> votes;
+    for (const auto fn : mod->FindAllFunctionsFromStringRefs({"CSWeaponData"}))
+    {
+        const auto* range = mod->GetFunctionRange(fn);
+        if (range == nullptr)
+            continue;
+
+        int calls = -1;
+        ZydisUtility::ScanInstructions(range->start, range->end,
+                                       [&](uintptr_t ip, const ZydisDecodedInstruction& instr, const ZydisDecodedOperand* operands) {
+                                           if (instr.mnemonic == ZYDIS_MNEMONIC_LEA
+                                               && operands[0].type == ZYDIS_OPERAND_TYPE_REGISTER && operands[0].reg.value == kFirstArgRegister
+                                               && operands[1].type == ZYDIS_OPERAND_TYPE_MEMORY && operands[1].mem.base == ZYDIS_REGISTER_RIP
+                                               && ZydisUtility::GetAbsoluteAddress(instr, operands[1], ip) == className)
+                                           {
+                                               calls = 0;
+                                               return false;
+                                           }
+
+                                           if (calls < 0)
+                                               return false;
+
+                                           const auto target = ResolveCallOrTailJump(mod, range->start, range->end, ip, instr, operands);
+                                           if (instr.mnemonic != ZYDIS_MNEMONIC_CALL && target == 0)
+                                               return false;
+
+                                           if (++calls < 2)
+                                               return false;
+
+                                           if (target != 0 && mod->IsInModule(target) && IsWeaponDataWrapperFactory(mod, target))
+                                               ++votes[target];
+
+                                           calls = -1;
+                                           return false;
+                                       });
+    }
+
+    const auto factory = PickUniqueTopVote(votes);
+    if (factory != 0)
+        FLOG("Found cs_script CSWeaponData wrapper factory at server+%llx (%zu candidates)",
+             static_cast<uint64_t>(factory - mod->Base()),
+             votes.size());
+
+    return factory;
 }
 
 // V8 is linked shared (USING_V8_SHARED), but much of the API we depend on is inlined
@@ -815,6 +1011,20 @@ bool InitV8()
         return false;
     }
 
+    s_ResolveWeaponData = reinterpret_cast<ScriptWeaponDataResolveFn>(GetResolveWeaponDataAddress());
+    if (s_ResolveWeaponData == nullptr)
+    {
+        WARN("cs_script: CSWeaponData resolver not resolved");
+        return false;
+    }
+
+    s_CreateWeaponDataWrapper = reinterpret_cast<ScriptWeaponDataWrapperFn>(GetCreateWeaponDataWrapperAddress());
+    if (s_CreateWeaponDataWrapper == nullptr)
+    {
+        WARN("cs_script: CSWeaponData wrapper factory not resolved");
+        return false;
+    }
+
     s_GetCurrentScript = reinterpret_cast<GetCurrentScriptFn>(GetCurrentScriptAddress());
     if (s_GetCurrentScript == nullptr)
     {
@@ -929,6 +1139,37 @@ v8::Local<v8::Value> ScriptToV8Value(v8::Isolate* isolate, v8::Local<v8::Context
             return v8::Null(isolate);
 
         return wrapper;
+    }
+    case ScriptValueType::WeaponData: {
+        if (v.weaponData == nullptr)
+            return v8::Null(isolate);
+
+        const char* sym = InternGlobalSymbol("CSWeaponData");
+        if (sym == nullptr)
+            return v8::Null(isolate);
+
+        v8::Local<v8::Object> wrapper;
+#ifdef PLATFORM_WINDOWS
+        s_CreateWeaponDataWrapper(reinterpret_cast<v8::Object**>(&wrapper), &sym, v.weaponData);
+#else
+        *reinterpret_cast<v8::Object**>(&wrapper) = s_CreateWeaponDataWrapper(&sym, v.weaponData);
+#endif
+
+        if (wrapper.IsEmpty() || !wrapper->IsObject())
+            return v8::Null(isolate);
+
+        return wrapper;
+    }
+    case ScriptValueType::Precache: {
+        auto* script = reinterpret_cast<CCSBaseScript*>(s_GetCurrentScript());
+        if (script == nullptr)
+            return v8::Null(isolate);
+
+        auto** wrapper = script->m_mapPrecacheWrappers.GetPtr(v.spawnGroup);
+        if (wrapper == nullptr || *wrapper == nullptr || (*wrapper)->IsEmpty())
+            return v8::Null(isolate);
+
+        return (*wrapper)->Get(isolate);
     }
     case ScriptValueType::Object:
     case ScriptValueType::Array: {
@@ -1244,7 +1485,8 @@ bool WriteScriptVariable(CBaseEntity* entity, const char* name, const ScriptValu
     v8::Local<v8::Value> newValue;
     {
         ScopedOwnerScript ownerScope(entity);
-        if (in.type == ScriptValueType::Entity && !ownerScope.pushed)
+        if ((in.type == ScriptValueType::Entity || in.type == ScriptValueType::WeaponData || in.type == ScriptValueType::Precache)
+            && !ownerScope.pushed)
             return false;
 
         newValue = ScriptToV8Value(isolate, ctx, in);

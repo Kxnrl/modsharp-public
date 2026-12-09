@@ -20,6 +20,7 @@
 using System.Runtime.InteropServices;
 using Sharp.Shared.Enums;
 using Sharp.Shared.GameEntities;
+using Sharp.Shared.GameObjects;
 
 namespace Sharp.Shared.Types;
 
@@ -57,17 +58,25 @@ public unsafe struct ScriptValue
 
     [FieldOffset(8)]
     public Vector Vector;
+
+    [FieldOffset(8)]
+    public nint WeaponData;
+
+    [FieldOffset(8)]
+    public uint SpawnGroup;
 }
 
 public record struct ScriptReturnValue
 {
-    public ScriptValueType Type   { get; }
-    public bool?           Bool   { get; }
-    public double?         Number { get; }
-    public string?         String { get; }
-    public IBaseEntity?    Entity { get; }
-    public Vector?         Vector { get; }
-    public uint?           Handle { get; }
+    public ScriptValueType Type       { get; }
+    public bool?           Bool       { get; }
+    public double?         Number     { get; }
+    public string?         String     { get; }
+    public IBaseEntity?    Entity     { get; }
+    public Vector?         Vector     { get; }
+    public uint?           Handle     { get; }
+    public IWeaponData?    WeaponData { get; }
+    public ScriptPrecache? Precache   { get; }
 
     public ScriptReturnValue(bool value)
     {
@@ -97,6 +106,18 @@ public record struct ScriptReturnValue
     {
         Type   = ScriptValueType.Vector;
         Vector = value;
+    }
+
+    public ScriptReturnValue(IWeaponData value)
+    {
+        Type       = ScriptValueType.WeaponData;
+        WeaponData = value;
+    }
+
+    public ScriptReturnValue(ScriptPrecache value)
+    {
+        Type     = ScriptValueType.Precache;
+        Precache = value;
     }
 
     public ScriptReturnValue(ScriptObject value)

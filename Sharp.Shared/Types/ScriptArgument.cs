@@ -20,6 +20,7 @@
 using System;
 using Sharp.Shared.Enums;
 using Sharp.Shared.GameEntities;
+using Sharp.Shared.GameObjects;
 using Sharp.Shared.Objects;
 
 namespace Sharp.Shared.Types;
@@ -33,6 +34,8 @@ public readonly struct ScriptArgument
     private readonly Vector                                _vector;
     private readonly string?                               _string;
     private readonly IBaseEntity?                          _entity;
+    private readonly IWeaponData?                          _weaponData;
+    private readonly ScriptPrecache                        _precache;
     private readonly (string Key, ScriptArgument Value)[]? _object;
     private readonly ScriptArgument[]?                     _array;
 
@@ -58,6 +61,18 @@ public readonly struct ScriptArgument
     {
         Type    = ScriptValueType.Entity;
         _entity = entity;
+    }
+
+    private ScriptArgument(IWeaponData weaponData)
+    {
+        Type        = ScriptValueType.WeaponData;
+        _weaponData = weaponData;
+    }
+
+    private ScriptArgument(ScriptPrecache precache)
+    {
+        Type      = ScriptValueType.Precache;
+        _precache = precache;
     }
 
     private ScriptArgument((string Key, ScriptArgument Value)[] fields)
@@ -94,6 +109,12 @@ public readonly struct ScriptArgument
     public static ScriptArgument Entity(IBaseEntity entity)
         => new (entity);
 
+    public static ScriptArgument WeaponData(IWeaponData weaponData)
+        => new (weaponData);
+
+    public static ScriptArgument Precache(ScriptPrecache precache)
+        => new (precache);
+
     public static ScriptArgument Object(params (string Key, ScriptArgument Value)[] fields)
         => new (fields);
 
@@ -109,6 +130,11 @@ public readonly struct ScriptArgument
     public string? AsString => Type == ScriptValueType.String ? _string : throw Mismatch(ScriptValueType.String);
 
     public IBaseEntity? AsEntity => Type == ScriptValueType.Entity ? _entity : throw Mismatch(ScriptValueType.Entity);
+
+    public IWeaponData? AsWeaponData
+        => Type == ScriptValueType.WeaponData ? _weaponData : throw Mismatch(ScriptValueType.WeaponData);
+
+    public ScriptPrecache AsPrecache => Type == ScriptValueType.Precache ? _precache : throw Mismatch(ScriptValueType.Precache);
 
     public ReadOnlySpan<(string Key, ScriptArgument Value)> AsObject
         => Type == ScriptValueType.Object ? _object : throw Mismatch(ScriptValueType.Object);

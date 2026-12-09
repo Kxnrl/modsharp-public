@@ -85,6 +85,17 @@ static void ScriptCallMarshalArg(v8::FunctionCallbackInfo<v8::Value>* info, int3
         tryCatch.Reset();
 }
 
+static void ScriptCallMarshalThis(v8::FunctionCallbackInfo<v8::Value>* info, ScriptValue* out)
+{
+    if (info == nullptr)
+    {
+        out->type = ScriptValueType::Null;
+        return;
+    }
+
+    MarshalScriptThis(*info, *out);
+}
+
 // values_ is FunctionCallbackInfo's 2nd member (v8-function-callback.h: implicit_args_ @0, values_ @
 // kApiSystemPointerSize).
 // GC-safe: values_[i] IS the slot operator[](i) reads (Local::FromSlot(values_+i)), a GC-updated root, so
@@ -478,6 +489,7 @@ void Init()
     bridge::CreateNative("Script.GetCaller", reinterpret_cast<void*>(ScriptCallGetCaller));
     bridge::CreateNative("Script.GetArgCount", reinterpret_cast<void*>(ScriptCallGetArgCount));
     bridge::CreateNative("Script.MarshalArg", reinterpret_cast<void*>(ScriptCallMarshalArg));
+    bridge::CreateNative("Script.MarshalThis", reinterpret_cast<void*>(ScriptCallMarshalThis));
     bridge::CreateNative("Script.SetArg", reinterpret_cast<void*>(ScriptCallSetArg));
 
     bridge::CreateNative("Script.NewObject", reinterpret_cast<void*>(ScriptCallNewObject));

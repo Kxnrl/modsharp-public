@@ -23,9 +23,11 @@ using System.Diagnostics.CodeAnalysis;
 using Sharp.Core.Bridges.Natives;
 using Sharp.Core.CStrike;
 using Sharp.Core.GameEntities;
+using Sharp.Core.GameObjects;
 using Sharp.Core.Managers;
 using Sharp.Shared.Enums;
 using Sharp.Shared.GameEntities;
+using Sharp.Shared.GameObjects;
 using Sharp.Shared.Helpers;
 using Sharp.Shared.Objects;
 using Sharp.Shared.Types;
@@ -90,6 +92,28 @@ internal sealed unsafe class ScriptCallContext : ContextObject, IScriptCallConte
             CheckDisposed();
 
             return _caller;
+        }
+    }
+
+    public ScriptValueType ThisType => ReadThis().Type;
+
+    public IWeaponData? ThisWeaponData
+    {
+        get
+        {
+            var sv = ReadThis();
+
+            return sv.Type == ScriptValueType.WeaponData ? WeaponData.Create(sv.WeaponData) : null;
+        }
+    }
+
+    public ScriptPrecache? ThisPrecache
+    {
+        get
+        {
+            var sv = ReadThis();
+
+            return sv.Type == ScriptValueType.Precache ? new ScriptPrecache(sv.SpawnGroup) : null;
         }
     }
 
@@ -163,6 +187,30 @@ internal sealed unsafe class ScriptCallContext : ContextObject, IScriptCallConte
             ScriptValueType.Entity => BaseEntity.Create(Entity.FindByEHandle(sv.Entity)),
             ScriptValueType.Null   => null,
             _                      => throw TypeMismatch(index, ScriptValueType.Entity, sv.Type),
+        };
+    }
+
+    public IWeaponData? GetWeaponData(int index)
+    {
+        var sv = ReadArg(index);
+
+        return sv.Type switch
+        {
+            ScriptValueType.WeaponData => WeaponData.Create(sv.WeaponData),
+            ScriptValueType.Null       => null,
+            _                          => throw TypeMismatch(index, ScriptValueType.WeaponData, sv.Type),
+        };
+    }
+
+    public ScriptPrecache? GetPrecache(int index)
+    {
+        var sv = ReadArg(index);
+
+        return sv.Type switch
+        {
+            ScriptValueType.Precache => new ScriptPrecache(sv.SpawnGroup),
+            ScriptValueType.Null     => null,
+            _                        => throw TypeMismatch(index, ScriptValueType.Precache, sv.Type),
         };
     }
 
@@ -346,6 +394,12 @@ internal sealed unsafe class ScriptCallContext : ContextObject, IScriptCallConte
     public void SetArg(int index, IBaseEntity value)
         => SetArgCore(index, new ScriptValue { Type = ScriptValueType.Entity, Entity = value.Handle.GetValue() });
 
+    public void SetArg(int index, IWeaponData value)
+        => SetArgCore(index, new ScriptValue { Type = ScriptValueType.WeaponData, WeaponData = value.GetAbsPtr() });
+
+    public void SetArg(int index, ScriptPrecache value)
+        => SetArgCore(index, new ScriptValue { Type = ScriptValueType.Precache, SpawnGroup = value.SpawnGroup });
+
     public void SetArg(int index, ScriptObject value)
         => SetArgCore(index, new ScriptValue { Type = ScriptValueType.Object, Handle = value.Handle });
 
@@ -376,6 +430,17 @@ internal sealed unsafe class ScriptCallContext : ContextObject, IScriptCallConte
         return sv;
     }
 
+    private ScriptValue ReadThis()
+    {
+        CheckDisposed();
+
+        var sv = default(ScriptValue);
+
+        Native.MarshalThis(_info, &sv);
+
+        return sv;
+    }
+
     // Must be a ScriptThrowException: only it is turned by Dispatch into ret.Error and carried back to the script as a JS Error; a plain exception would fall back to the generic failure.
     private static ScriptThrowException TypeMismatch(int index, ScriptValueType expected, ScriptValueType actual)
         => new ($"cs_script arg {index}: expected {expected} or null, got {actual}");
@@ -393,6 +458,13 @@ internal sealed unsafe class ScriptCallContext : ContextObject, IScriptCallConte
         CheckDisposed();
 
         return BaseEntity.Create(Entity.FindByEHandle(value.Entity));
+    }
+
+    public IWeaponData? ResolveWeaponData(in ScriptValue value)
+    {
+        CheckDisposed();
+
+        return WeaponData.Create(value.WeaponData);
     }
 
     protected override void OnDisposed()

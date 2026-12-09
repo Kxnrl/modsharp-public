@@ -33,6 +33,8 @@ public static unsafe partial class Script
 
     public static partial void MarshalArg(nint info, int index, ScriptValue* value);
 
+    public static partial void MarshalThis(nint info, ScriptValue* value);
+
     public static partial void SetArg(nint info, int index, ScriptValue* value);
 
     // Object / Array composite ops. `handle` indexes the per-call V8 handle table (see cs_script.cpp
