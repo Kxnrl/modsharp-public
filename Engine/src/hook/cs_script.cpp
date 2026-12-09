@@ -40,6 +40,7 @@
 #include <v8.h>
 
 #include <charconv>
+#include <cmath>
 #include <deque>
 #include <memory>
 #include <unordered_map>
@@ -227,10 +228,98 @@ DECLARE_SCRIPT_INSTANCE_METHOD(ModSharpVersion)
     info.GetReturnValue().Set(v8::String::NewFromUtf8Literal(isolate, MODSHARP_VERSION));
 }
 
+template <int N>
+static bool GetNumberProperty(v8::Local<v8::Context> context, v8::Local<v8::Object> object, const char (&name)[N], double& out)
+{
+    v8::Local<v8::Value> value;
+    if (!object->Get(context, v8::String::NewFromUtf8Literal(context->GetIsolate(), name)).ToLocal(&value) || !value->IsNumber())
+        return false;
+
+    out = value.As<v8::Number>()->Value();
+    return true;
+}
+
+static char* FormatFloats(char* first, char* last, const double* values, int count)
+{
+    char* p = first;
+    for (int i = 0; i < count; ++i)
+    {
+        const auto value = static_cast<float>(values[i]);
+        if (!std::isfinite(value))
+            return nullptr;
+
+        if (i != 0)
+            *p++ = ' ';
+        p = std::to_chars(p, last, value, std::chars_format::general, 9).ptr;
+    }
+    return p;
+}
+
+static char* FormatColor(char* first, char* last, const double* values, int count)
+{
+    char* p = first;
+    for (int i = 0; i < count; ++i)
+    {
+        const double value = values[i];
+        if (!(value >= 0 && value <= 255) || value != std::floor(value))
+            return nullptr;
+
+        if (i != 0)
+            *p++ = ' ';
+        p = std::to_chars(p, last, static_cast<int>(value)).ptr;
+    }
+    return p;
+}
+
+static bool FormatObjectKeyValue(v8::Local<v8::Context> context, v8::Local<v8::Value> value, char* first, char* last, char*& end)
+{
+    end = nullptr;
+
+    if (!value->IsObject() || value->IsArray())
+        return false;
+
+    const auto object = value.As<v8::Object>();
+    double     values[4];
+
+    if (GetNumberProperty(context, object, "x", values[0]) && GetNumberProperty(context, object, "y", values[1])
+        && GetNumberProperty(context, object, "z", values[2]))
+    {
+        end = FormatFloats(first, last, values, 3);
+        return true;
+    }
+
+    if (GetNumberProperty(context, object, "pitch", values[0]) && GetNumberProperty(context, object, "yaw", values[1])
+        && GetNumberProperty(context, object, "roll", values[2]))
+    {
+        end = FormatFloats(first, last, values, 3);
+        return true;
+    }
+
+    if (GetNumberProperty(context, object, "r", values[0]) && GetNumberProperty(context, object, "g", values[1])
+        && GetNumberProperty(context, object, "b", values[2]))
+    {
+        v8::Local<v8::Value> alpha;
+        if (!object->Get(context, v8::String::NewFromUtf8Literal(context->GetIsolate(), "a")).ToLocal(&alpha))
+            return false;
+
+        if (alpha->IsUndefined())
+        {
+            end = FormatColor(first, last, values, 3);
+        }
+        else if (alpha->IsNumber())
+        {
+            values[3] = alpha.As<v8::Number>()->Value();
+            end       = FormatColor(first, last, values, 4);
+        }
+        return true;
+    }
+
+    return false;
+}
+
 DECLARE_SCRIPT_INSTANCE_METHOD(SpawnEntityFromKeyValues)
 {
     // Instance.SpawnEntityFromKeyValues('prop_dynamic', { model: 'x.vmdl', origin: Vector(0,0,64), spawnflags: 128, predict: false })
-    // boolean / number / string / Vector
 
     auto isolate = info.GetIsolate();
     auto context = isolate->GetCurrentContext();
@@ -295,8 +384,17 @@ DECLARE_SCRIPT_INSTANCE_METHOD(SpawnEntityFromKeyValues)
                 }
                 else
                 {
+                    const auto f = static_cast<float>(d);
+                    if (!std::isfinite(f))
+                    {
+                        const auto error = std::string("SpawnEntityFromKeyValues: invalid value for key '") + key
+                                           + "' (number must be finite and within float range)";
+                        isolate->ThrowError(MakeV8String(isolate, error.c_str()));
+                        return;
+                    }
+
                     item.Value.type    = KeyValuesVariantValueItemType_Float;
-                    item.Value.flValue = static_cast<float>(d);
+                    item.Value.flValue = f;
                 }
             }
             else if (jsVal->IsString())
@@ -306,29 +404,29 @@ DECLARE_SCRIPT_INSTANCE_METHOD(SpawnEntityFromKeyValues)
                 item.Value.type    = KeyValuesVariantValueItemType_String;
                 item.Value.szValue = storage.back().c_str();
             }
-            else if (Vector vec; V8ToVector(context, jsVal, vec))
-            {
-                // Vector is the one non-scalar exception: entity KVs have no vector variant, so serialize
-                // {x,y,z} to the "x y z" string the engine parses for origin/angles.
-                // std::to_chars is locale-independent (always '.'); std::to_string would honor a comma-decimal
-                // locale and corrupt the "x y z" that the engine's strtod-based origin/angles parser reads.
-                char        buf[96];
-                char* const end = buf + sizeof(buf);
-                char*       p   = std::to_chars(buf, end, vec.x).ptr;
-                *p++            = ' ';
-                p               = std::to_chars(p, end, vec.y).ptr;
-                *p++            = ' ';
-                p               = std::to_chars(p, end, vec.z).ptr;
-                storage.emplace_back(buf, static_cast<size_t>(p - buf));
-                item.Value.type    = KeyValuesVariantValueItemType_String;
-                item.Value.szValue = storage.back().c_str();
-            }
             else
             {
-                const auto error = std::string("SpawnEntityFromKeyValues: unsupported value for key '") + key
-                                   + "' (only boolean / number / string / vector)";
-                isolate->ThrowError(MakeV8String(isolate, error.c_str()));
-                return;
+                char  buf[96];
+                char* end = nullptr;
+                if (!FormatObjectKeyValue(context, jsVal, buf, buf + sizeof(buf), end))
+                {
+                    const auto error = std::string("SpawnEntityFromKeyValues: unsupported value for key '") + key
+                                       + "' (only boolean / number / string / Vector / QAngle / Color)";
+                    isolate->ThrowError(MakeV8String(isolate, error.c_str()));
+                    return;
+                }
+
+                if (end == nullptr)
+                {
+                    const auto error = std::string("SpawnEntityFromKeyValues: invalid value for key '") + key
+                                       + "' (Vector / QAngle components must be finite, Color components must be integers in 0~255)";
+                    isolate->ThrowError(MakeV8String(isolate, error.c_str()));
+                    return;
+                }
+
+                storage.emplace_back(buf, static_cast<size_t>(end - buf));
+                item.Value.type    = KeyValuesVariantValueItemType_String;
+                item.Value.szValue = storage.back().c_str();
             }
 
             storage.emplace_back(key);
