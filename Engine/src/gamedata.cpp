@@ -966,7 +966,7 @@ static bool FindAddress(std::unordered_map<std::string, GameDataAddress, StringH
             }
         }
 
-        if (address == 0 && sig_found)
+        if (address == 0 && sig_found && ref_result != RefResult::Ambiguous)
         {
             if (ref_result == RefResult::Failed)
             {
