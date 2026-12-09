@@ -164,6 +164,45 @@ internal sealed class ScriptManager : ICoreScriptManager
         return Native.WriteVariable(script.GetAbsPtr(), name, &val);
     }
 
+    public unsafe ScriptHeapStatistics GetHeapStatistics()
+    {
+        EnsureGameThread();
+
+        var stats = default(ScriptHeapStats);
+
+        if (!Native.GetHeapStatistics(&stats))
+        {
+            throw new InvalidOperationException("cs_script: the V8 isolate is unavailable");
+        }
+
+        return new ScriptHeapStatistics
+        {
+            TotalHeapSize            = stats.TotalHeapSize,
+            TotalHeapSizeExecutable  = stats.TotalHeapSizeExecutable,
+            TotalPhysicalSize        = stats.TotalPhysicalSize,
+            TotalAvailableSize       = stats.TotalAvailableSize,
+            UsedHeapSize             = stats.UsedHeapSize,
+            HeapSizeLimit            = stats.HeapSizeLimit,
+            MallocedMemory           = stats.MallocedMemory,
+            PeakMallocedMemory       = stats.PeakMallocedMemory,
+            ExternalMemory           = stats.ExternalMemory,
+            TotalGlobalHandlesSize   = stats.TotalGlobalHandlesSize,
+            UsedGlobalHandlesSize    = stats.UsedGlobalHandlesSize,
+            NumberOfNativeContexts   = stats.NumberOfNativeContexts,
+            NumberOfDetachedContexts = stats.NumberOfDetachedContexts,
+        };
+    }
+
+    public void CollectGarbage()
+    {
+        EnsureGameThread();
+
+        if (!Native.CollectGarbage())
+        {
+            throw new InvalidOperationException("cs_script: the V8 isolate is unavailable");
+        }
+    }
+
 #endregion
 
     public unsafe bool InvokeCallback(uint id, ReadOnlySpan<ScriptArgument> args, out ScriptReturnValue? result)

@@ -71,4 +71,18 @@ public interface IScriptManager
     /// <returns><see langword="false" /> when the name is not resolved or the binding is read-only.</returns>
     /// <exception cref="InvalidOperationException">not called on the game thread.</exception>
     bool TryWriteVariable(IBaseEntity script, string name, ScriptReturnValue value);
+
+    /// <summary>
+    ///     Heap statistics of the process-wide cs_script V8 isolate. Objects that became garbage since the last full GC
+    ///     are still counted; call <see cref="CollectGarbage" /> first to read only what is retained.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">not called on the game thread, or the isolate is unavailable.</exception>
+    ScriptHeapStatistics GetHeapStatistics();
+
+    /// <summary>
+    ///     Run several full GCs on the cs_script V8 isolate (V8 <c>LowMemoryNotification</c>). Stalls the game thread,
+    ///     hundreds of ms per pass on a large heap.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">not called on the game thread, or the isolate is unavailable.</exception>
+    void CollectGarbage();
 }

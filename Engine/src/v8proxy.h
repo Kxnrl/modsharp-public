@@ -130,6 +130,27 @@ bool ReadScriptVariable(CBaseEntity* entity, const char* name, ScriptValue& out)
 
 bool WriteScriptVariable(CBaseEntity* entity, const char* name, const ScriptValue& in);
 
+struct ScriptHeapStats
+{
+    uint64_t total_heap_size;
+    uint64_t total_heap_size_executable;
+    uint64_t total_physical_size;
+    uint64_t total_available_size;
+    uint64_t used_heap_size;
+    uint64_t heap_size_limit;
+    uint64_t malloced_memory;
+    uint64_t peak_malloced_memory;
+    uint64_t external_memory;
+    uint64_t total_global_handles_size;
+    uint64_t used_global_handles_size;
+    uint64_t number_of_native_contexts;
+    uint64_t number_of_detached_contexts;
+};
+
+bool GetScriptHeapStatistics(ScriptHeapStats& out);
+
+bool CollectScriptGarbage();
+
 // Call PopOwnerScript only when PushOwnerScript returned true.
 bool PushOwnerScript(CBaseEntity* owner);
 void PopOwnerScript();

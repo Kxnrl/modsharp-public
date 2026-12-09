@@ -17,6 +17,7 @@
  * along with ModSharp. If not, see <https://www.gnu.org/licenses/>.
  */
 
+using System.Runtime.InteropServices;
 using Sharp.Shared.Types;
 
 namespace Sharp.Core.Bridges.Natives;
@@ -92,4 +93,26 @@ public static unsafe partial class Script
     public static partial bool ReadVariable(nint entity, string name, ScriptValue* value);
 
     public static partial bool WriteVariable(nint entity, string name, ScriptValue* value);
+
+    public static partial bool GetHeapStatistics(ScriptHeapStats* stats);
+
+    public static partial bool CollectGarbage();
+}
+
+[StructLayout(LayoutKind.Sequential)]
+public struct ScriptHeapStats
+{
+    public ulong TotalHeapSize;
+    public ulong TotalHeapSizeExecutable;
+    public ulong TotalPhysicalSize;
+    public ulong TotalAvailableSize;
+    public ulong UsedHeapSize;
+    public ulong HeapSizeLimit;
+    public ulong MallocedMemory;
+    public ulong PeakMallocedMemory;
+    public ulong ExternalMemory;
+    public ulong TotalGlobalHandlesSize;
+    public ulong UsedGlobalHandlesSize;
+    public ulong NumberOfNativeContexts;
+    public ulong NumberOfDetachedContexts;
 }

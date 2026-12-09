@@ -475,6 +475,19 @@ static bool ScriptCallWriteVariable(CBaseEntity* entity, const char* name, Scrip
     return WriteScriptVariable(entity, name, *in);
 }
 
+static bool ScriptCallGetHeapStatistics(ScriptHeapStats* out)
+{
+    if (out == nullptr)
+        return false;
+
+    return GetScriptHeapStatistics(*out);
+}
+
+static bool ScriptCallCollectGarbage()
+{
+    return CollectScriptGarbage();
+}
+
 namespace natives::script
 {
 static void RegisterMethod(const char* className, const char* methodName, int32_t managedId)
@@ -512,6 +525,8 @@ void Init()
     bridge::CreateNative("Script.HandleFrameEnd", reinterpret_cast<void*>(ScriptCallHandleFrameEnd));
     bridge::CreateNative("Script.ReadVariable", reinterpret_cast<void*>(ScriptCallReadVariable));
     bridge::CreateNative("Script.WriteVariable", reinterpret_cast<void*>(ScriptCallWriteVariable));
+    bridge::CreateNative("Script.GetHeapStatistics", reinterpret_cast<void*>(ScriptCallGetHeapStatistics));
+    bridge::CreateNative("Script.CollectGarbage", reinterpret_cast<void*>(ScriptCallCollectGarbage));
 
     bridge::CreateNative("Script.CreateCallback", reinterpret_cast<void*>(CreateManagedCallback));
     bridge::CreateNative("Script.ReleaseCallback", reinterpret_cast<void*>(ReleaseManagedCallback));

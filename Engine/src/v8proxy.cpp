@@ -1560,6 +1560,44 @@ bool WriteScriptVariable(CBaseEntity* entity, const char* name, const ScriptValu
     return false;
 }
 
+bool GetScriptHeapStatistics(ScriptHeapStats& out)
+{
+    v8::Isolate* isolate = s_ScriptIsolate != nullptr ? s_ScriptIsolate : v8::Isolate::GetCurrent();
+    if (isolate == nullptr)
+        return false;
+
+    v8::HeapStatistics stats;
+    isolate->GetHeapStatistics(&stats);
+
+    out.total_heap_size             = stats.total_heap_size();
+    out.total_heap_size_executable  = stats.total_heap_size_executable();
+    out.total_physical_size         = stats.total_physical_size();
+    out.total_available_size        = stats.total_available_size();
+    out.used_heap_size              = stats.used_heap_size();
+    out.heap_size_limit             = stats.heap_size_limit();
+    out.malloced_memory             = stats.malloced_memory();
+    out.peak_malloced_memory        = stats.peak_malloced_memory();
+    out.external_memory             = stats.external_memory();
+    out.total_global_handles_size   = stats.total_global_handles_size();
+    out.used_global_handles_size    = stats.used_global_handles_size();
+    out.number_of_native_contexts   = stats.number_of_native_contexts();
+    out.number_of_detached_contexts = stats.number_of_detached_contexts();
+
+    return true;
+}
+
+bool CollectScriptGarbage()
+{
+    v8::Isolate* isolate = s_ScriptIsolate != nullptr ? s_ScriptIsolate : v8::Isolate::GetCurrent();
+    if (isolate == nullptr)
+        return false;
+
+    v8::Isolate::Scope isolateScope(isolate);
+    isolate->LowMemoryNotification();
+
+    return true;
+}
+
 // Persistent JS callbacks — a v8::Function a script hands to a registered C# method, kept alive across
 // calls and invoked later from C#. Each is owned by the point_script that created it (EHandle) and
 // released on Dispose, owner death, or map end. The isolate is process-level and single-threaded, so a
