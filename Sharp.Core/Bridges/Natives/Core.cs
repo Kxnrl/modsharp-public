@@ -20,6 +20,7 @@
 using System;
 using Sharp.Core.Attributes;
 using Sharp.Shared.Enums;
+using Sharp.Shared.Types;
 
 namespace Sharp.Core.Bridges.Natives;
 
@@ -74,6 +75,8 @@ public static unsafe partial class Core
     public static partial bool SetMemoryAccess(nint address, long size, MemoryAccess access, MemoryAccess* originalAccess);
 
     public static partial void RejectConnection(uint hNetInfo, NetworkDisconnectionReason reason);
+
+    public static partial void LoadSpawnGroup(string worldName, Matrix3x4* worldOffset, bool blockUntilLoaded);
 
     public static partial uint MakeStringToken(string str);
 }

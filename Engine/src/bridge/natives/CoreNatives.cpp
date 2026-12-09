@@ -39,6 +39,7 @@
 #include "cstrike/interface/INetworkStringTable.h"
 #include "cstrike/interface/IServerGameClient.h"
 #include "cstrike/type/CHashKey.h"
+#include "cstrike/type/SpawnGroup.h"
 
 namespace natives::core
 {
@@ -275,6 +276,17 @@ static void* InstallVirtualHook(void* vTable, int index, void* hook)
     return vtablehook_hook_direct(vTable, hook, index);
 }
 
+static void LoadSpawnGroup(const char* worldName, const matrix3x4_t& worldOffset, bool blockUntilLoaded)
+{
+    SpawnGroupDesc_t sgd;
+    sgd.m_sWorldName        = worldName;
+    sgd.m_vecWorldOffset    = worldOffset;
+    sgd.m_sEntityFilterName = "mapload";
+    sgd.m_bBlockUntilLoaded = blockUntilLoaded;
+
+    engine->LoadSpawnGroup(&sgd);
+}
+
 static uint32_t NativeMakeStringToken(const char* str)
 {
     CHashKey key(str);
@@ -295,6 +307,7 @@ void Init()
     bridge::CreateNative("Core.LogColorText", reinterpret_cast<void*>(ColorText));
     bridge::CreateNative("Core.FatalError", reinterpret_cast<void*>(EngineError));
     bridge::CreateNative("Core.RejectConnection", reinterpret_cast<void*>(RejectConnection));
+    bridge::CreateNative("Core.LoadSpawnGroup", reinterpret_cast<void*>(LoadSpawnGroup));
 
     // VEngineServer
     bridge::CreateNative("Engine.ChangeLevel", reinterpret_cast<void*>(ChangeLevel));

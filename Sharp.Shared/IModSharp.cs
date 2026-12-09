@@ -496,6 +496,14 @@ public interface IModSharp
     IMemAlloc GetMemAlloc();
 
     /// <summary>
+    ///     Load spawn group
+    ///     <remarks>
+    ///         With <paramref name="blockUntilLoaded" />, blocks the main thread until its resources are loaded.
+    ///     </remarks>
+    /// </summary>
+    void LoadSpawnGroup(string worldName, Matrix3x4 worldOffset, bool blockUntilLoaded);
+
+    /// <summary>
     ///     Find weapon VData by name
     ///     <remarks>
     ///         The VData found here is read-only and cannot be modified.

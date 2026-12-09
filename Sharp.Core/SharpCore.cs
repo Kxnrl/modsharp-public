@@ -1115,6 +1115,9 @@ internal partial class SharpCore : ISharpCore
     public IMemAlloc GetMemAlloc()
         => CoreBridge.MemAlloc;
 
+    public unsafe void LoadSpawnGroup(string worldName, Matrix3x4 worldOffset, bool blockUntilLoaded)
+        => Bridges.Natives.Core.LoadSpawnGroup(worldName, &worldOffset, blockUntilLoaded);
+
     public uint MakeStringToken(string str)
         => Bridges.Natives.Core.MakeStringToken(str);
 
