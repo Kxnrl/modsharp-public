@@ -289,7 +289,7 @@ static SpawnGroup_t LoadSpawnGroup(const char* worldName, const matrix3x4_t& wor
 
 static void UnloadSpawnGroup(SpawnGroup_t hSpawnGroup)
 {
-    engine->UnloadSpawnGroup(hSpawnGroup, 0);
+    engine->UnloadSpawnGroup(hSpawnGroup, kSGUO_None);
 }
 
 static uint32_t NativeMakeStringToken(const char* str)
