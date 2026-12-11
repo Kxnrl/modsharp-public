@@ -49,6 +49,8 @@
 CConVarBaseData*        g_pModSharpConVar;
 static CConVarBaseData* ms_fix_server_query_players = nullptr;
 
+extern void DualMountAddonOnClientDisconnect(const CServerSideClient* pClient);
+
 static std::unordered_map<uint64_t, int32_t> s_bBannedSteamIds;
 
 void BanSteamIdInternal(uint64_t steamId, int32_t reason)
@@ -123,6 +125,9 @@ BeginMemberHookScope(CNetworkGameServer)
             // 这条路径不走游戏的 ClientDisconnect, Hook_ClientDisconnect 里的复位不会执行
             CCSPlayerController::ResetClanTagForSlot(pClient->GetSlot());
         }
+
+        if (pServer == sv)
+            DualMountAddonOnClientDisconnect(pClient);
 
         DisconnectClient(pServer, pClient, eReason);
 

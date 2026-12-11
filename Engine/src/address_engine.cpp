@@ -890,4 +890,111 @@ void ResolveNetworkGameServerOffsets()
             try_overwrite_offset("CNetworkGameServer::m_MapName", map_name);
         }
     }
+
+    // --- CNetworkGameServer::m_Addons ---
+    //
+    // GetMapName (vfunc 25) and GetAddonName (vfunc 26) are adjacent and share the exact same
+    // 5-instruction CUtlString::Get() leaf body, so a 1-slot vtable shift would silently resolve
+    // m_MapName instead of m_Addons. Because DualMountAddon writes through this offset, require
+    // both independent sources to agree (2/2) and overwrite gamedata to -1 (fail-closed) otherwise:
+    //
+    //   1. ReplyConnection log site ("Sending S2C_CONNECTION to %s [addons:'%s']\n", no vtable):
+    //        Linux:   mov r12, [r12+178h]   (overwrites saved_this with m_pString)
+    //        Windows: mov rax, [r13+178h]   then   lea r8, "Sending S2C_CONNECTION..."
+    //   2. CNetworkGameServer::GetAddonName vfunc leaf (address_scan::LeafUtlStringGetter).
+    {
+        auto is_r64 = [](const ZydisDecodedOperand& op) {
+            return op.type == ZYDIS_OPERAND_TYPE_REGISTER && op.size == 64;
+        };
+
+        auto writes_reg = [](const ZydisDecodedInstruction& instr, const ZydisDecodedOperand* ops, ZydisRegister reg) {
+            for (uint8_t i = 0; i < instr.operand_count; ++i)
+            {
+                if (ops[i].type == ZYDIS_OPERAND_TYPE_REGISTER
+                    && (ops[i].actions & ZYDIS_OPERAND_ACTION_MASK_WRITE) != 0
+                    && ZydisUtility::GetBaseRegister(ops[i].reg.value) == reg)
+                    return true;
+            }
+            return false;
+        };
+
+        ResolveVote addons{};
+        ResolveVote log_vote{};
+
+        // Collapse Source 1 to a single vote so inlined copies cannot self-corroborate without Source 2.
+        if (auto str = engine_mod->FindString("Sending S2C_CONNECTION to %s [addons:'%s']\n", false); str.IsValid())
+        {
+            for (const auto* range : address_scan::AnchorFunctions(engine_mod, str))
+            {
+                ZydisRegister saved_this     = ZYDIS_REGISTER_NONE;
+                bool          this_reg_valid = true;
+                int32_t       last_qword_off = -1;
+                int32_t       addons_off     = -1;
+
+                ZydisUtility::ScanInstructions(range->start, range->end, [&](uintptr_t ip, const ZydisDecodedInstruction& instr, const ZydisDecodedOperand* ops) -> bool {
+                    if (this_reg_valid && saved_this == ZYDIS_REGISTER_NONE
+                        && instr.mnemonic == ZYDIS_MNEMONIC_MOV && is_r64(ops[0]) && is_r64(ops[1])
+                        && ZydisUtility::GetBaseRegister(ops[1].reg.value) == kThisReg
+                        && !ZydisUtility::IsVolatileRegister(ops[0].reg.value))
+                    {
+                        saved_this = ZydisUtility::GetBaseRegister(ops[0].reg.value);
+                        return false;
+                    }
+
+                    if (this_reg_valid && (instr.mnemonic == ZYDIS_MNEMONIC_CALL || writes_reg(instr, ops, kThisReg)))
+                        this_reg_valid = false;
+
+                    if (saved_this != ZYDIS_REGISTER_NONE)
+                    {
+                        if (instr.mnemonic == ZYDIS_MNEMONIC_MOV && is_r64(ops[0]) && ops[1].size == 64 && address_scan::IsFieldMem(ops[1], saved_this))
+                            last_qword_off = static_cast<int32_t>(ops[1].mem.disp.value);
+
+                        // Stop once overwritten (e.g. Linux `mov r12, [r12+178h]`), ignoring cold-path `pop`.
+                        if (instr.mnemonic != ZYDIS_MNEMONIC_POP && writes_reg(instr, ops, saved_this))
+                            saved_this = ZYDIS_REGISTER_NONE;
+                    }
+
+                    if (instr.mnemonic == ZYDIS_MNEMONIC_LEA && (instr.attributes & ZYDIS_ATTRIB_IS_RELATIVE)
+                        && ZydisUtility::GetAbsoluteAddress(instr, ops[1], ip) == str.GetPtr())
+                    {
+                        addons_off = last_qword_off;
+                        return true;
+                    }
+
+                    return false;
+                });
+
+                log_vote.Add(addons_off);
+            }
+        }
+
+        if (log_vote.Ambiguous())
+        {
+            WARN("GameData auto-resolve: CNetworkGameServer::m_Addons log-site candidates disagree (%s).", log_vote.Describe().c_str());
+        }
+        else
+        {
+            addons.Add(log_vote.Value());
+
+            int32_t get_addon_vfunc = -1;
+            if (g_pGameData->GetVFunctionIndex("CNetworkGameServer::GetAddonName", &get_addon_vfunc)
+                && get_addon_vfunc >= 0)
+            {
+                const auto vfuncs = engine_mod->GetVFunctionsFromVTable("CNetworkGameServer");
+                if (static_cast<size_t>(get_addon_vfunc) < vfuncs.size())
+                    addons.Add(address_scan::LeafUtlStringGetter(engine_mod, vfuncs[get_addon_vfunc]));
+            }
+        }
+
+        if (addons.Corroborated() && addons.Value() > 0)
+        {
+            try_overwrite_offset("CNetworkGameServer::m_Addons", addons);
+        }
+        else
+        {
+            if (!log_vote.Ambiguous())
+                WARN("GameData auto-resolve: CNetworkGameServer::m_Addons uncorroborated (%s), disabling write.", addons.Empty() ? "none" : addons.Describe().c_str());
+            g_pGameData->OverwriteOffset("CNetworkGameServer::m_Addons", -1);
+        }
+    }
 }

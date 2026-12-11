@@ -24,6 +24,7 @@
 #include "cstrike/entity/PlayerController.h"
 #include "cstrike/type/CNetworkGameServer.h"
 #include "cstrike/type/CServerSideClient.h"
+#include "cstrike/type/CUtlString.h"
 
 #include <algorithm>
 
@@ -37,6 +38,15 @@ const char* CNetworkGameServer::GetAddonName()
 {
     DeclareVFuncIndex(CNetworkGameServer, GetAddonName, offset);
     return VCall_Manual(offset, const char*, this);
+}
+
+CUtlString* CNetworkGameServer::GetAddons() const
+{
+    int32_t offset = -1;
+    if (!g_pGameData->GetOffset("CNetworkGameServer::m_Addons", &offset) || offset <= 0)
+        return nullptr;
+
+    return GetFieldPointer<CUtlString*>(offset);
 }
 
 CUtlVector<CServerSideClient*>* CNetworkGameServer::GetClients() const

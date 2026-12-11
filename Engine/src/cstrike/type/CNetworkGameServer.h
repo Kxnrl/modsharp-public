@@ -28,6 +28,7 @@
 #include "cstrike/type/CUtlVector.h"
 
 class CServerSideClient;
+class CUtlString;
 
 class CNetworkGameServer : public CStrikeObject
 {
@@ -56,6 +57,7 @@ public:
     CServerSideClient* GetClientByUserId(UserId_t userId) const;
     CServerSideClient* GetClientBySteamId(SteamId_t steamId) const;
 
+    CUtlString*                     GetAddons() const;
     CUtlVector<CServerSideClient*>* GetClients() const;
 
     void PrintChannelTeam(HudPrint_t dest, CStrikeTeam_t team, const char* message) const;

@@ -328,6 +328,91 @@ inline int32_t LeafFieldGetter(CModule* mod, uintptr_t func, uint16_t operand_si
     return disp;
 }
 
+// CUtlString::Get() leaf getter -> field disp, else -1.
+//
+//   Linux:    mov    rax, [rdi+178h]    ; m_pString
+//             lea    rdx, [""]
+//             test   rax, rax
+//             cmove  rax, rdx
+//             ret
+//
+//   Windows:  mov    rdx, [rcx+178h]    ; m_pString
+//             lea    rax, [""]
+//             test   rdx, rdx
+//             cmovne rax, rdx
+//             ret
+inline int32_t LeafUtlStringGetter(CModule* mod, uintptr_t func, size_t max_size = 0x20)
+{
+    if (!mod->IsInModule(func))
+        return -1;
+
+    const auto*     range    = mod->GetFunctionRange(func);
+    const uintptr_t scan_end = range ? std::min(range->end, func + max_size) : (func + max_size);
+
+    auto r64 = [](const ZydisDecodedOperand& op) {
+        return (op.type == ZYDIS_OPERAND_TYPE_REGISTER && op.size == 64)
+            ? ZydisUtility::GetBaseRegister(op.reg.value)
+            : ZYDIS_REGISTER_NONE;
+    };
+
+    int32_t       disp      = -1;
+    ZydisRegister loaded    = ZYDIS_REGISTER_NONE;
+    ZydisRegister empty     = ZYDIS_REGISTER_NONE;
+    bool          saw_test  = false;
+    bool          saw_cmov  = false;
+    bool          clean_ret = false;
+
+    ZydisUtility::ScanInstructions(func, scan_end, [&](uintptr_t ip, const ZydisDecodedInstruction& instr, const ZydisDecodedOperand* ops) -> bool {
+        if (instr.mnemonic == ZYDIS_MNEMONIC_ENDBR64)
+            return false;
+
+        if (!saw_cmov && loaded == ZYDIS_REGISTER_NONE
+            && instr.mnemonic == ZYDIS_MNEMONIC_MOV && ops[1].size == 64 && IsFieldMem(ops[1], kThisReg))
+        {
+            if (const auto dst = r64(ops[0]); dst != ZYDIS_REGISTER_NONE && dst != empty)
+            {
+                loaded = dst;
+                disp   = static_cast<int32_t>(ops[1].mem.disp.value);
+                return false;
+            }
+        }
+
+        if (!saw_cmov && empty == ZYDIS_REGISTER_NONE
+            && instr.mnemonic == ZYDIS_MNEMONIC_LEA && (instr.attributes & ZYDIS_ATTRIB_IS_RELATIVE))
+        {
+            const auto dst    = r64(ops[0]);
+            const auto target = ZydisUtility::GetAbsoluteAddress(instr, ops[1], ip);
+            if (dst != ZYDIS_REGISTER_NONE && dst != loaded
+                && mod->IsInModule(target) && *reinterpret_cast<const char*>(target) == '\0')
+            {
+                empty = dst;
+                return false;
+            }
+            return true;
+        }
+
+        if (!saw_cmov && !saw_test && loaded != ZYDIS_REGISTER_NONE
+            && instr.mnemonic == ZYDIS_MNEMONIC_TEST && r64(ops[0]) == loaded && r64(ops[1]) == loaded)
+        {
+            saw_test = true;
+            return false;
+        }
+
+        if (!saw_cmov && saw_test && loaded != ZYDIS_REGISTER_NONE && empty != ZYDIS_REGISTER_NONE
+            && ((instr.mnemonic == ZYDIS_MNEMONIC_CMOVZ && loaded == ZYDIS_REGISTER_RAX && r64(ops[0]) == ZYDIS_REGISTER_RAX && r64(ops[1]) == empty)
+                || (instr.mnemonic == ZYDIS_MNEMONIC_CMOVNZ && empty == ZYDIS_REGISTER_RAX && r64(ops[0]) == ZYDIS_REGISTER_RAX && r64(ops[1]) == loaded)))
+        {
+            saw_cmov = true;
+            return false;
+        }
+
+        clean_ret = saw_cmov && instr.mnemonic == ZYDIS_MNEMONIC_RET;
+        return true;
+    });
+
+    return clean_ret ? disp : -1;
+}
+
 // True if a RIP-relative LEA target names `vtable_ptr`.
 //
 // GetVirtualTableByName returns the address objects store, which on the Itanium ABI is the vtable
