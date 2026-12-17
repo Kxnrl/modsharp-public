@@ -68,7 +68,7 @@ struct HostFxrUtils
     hostfxr_close_fn                         Close;
 } static s_HostFxrUtils;
 
-static char s_DotNetVersion[128] = "1.0";
+static char s_DotNetVersion[128] = "unknown";
 
 void* load_library(const char* path)
 {
@@ -171,7 +171,13 @@ static std::vector<std::string> s_vecSearchPaths = {};
 static Version                  s_highestVersionFound;
 static constexpr int            MIN_DOTNET_MAJOR_VERSION = 10;
 
-static std::string FindDotnetRuntime()
+struct HostFxrCandidate
+{
+    Version     version;
+    std::string path;
+};
+
+static std::vector<HostFxrCandidate> FindDotnetRuntime()
 {
 #ifdef WIN32
     static constexpr std::string_view dll = "hostfxr.dll";
@@ -182,9 +188,7 @@ static std::string FindDotnetRuntime()
     s_vecSearchPaths.emplace_back("/usr/lib/dotnet/host/fxr/");
 #endif
 
-    std::filesystem::path latest_file;
-    Version               latest_file_version;
-    bool                  found = false;
+    std::vector<HostFxrCandidate> candidates;
 
     for (const auto& search_path : s_vecSearchPaths)
     {
@@ -201,57 +205,22 @@ static std::string FindDotnetRuntime()
                 s_highestVersionFound = version;
             }
 
-            if (version > latest_file_version)
+            if (version.get(0) >= MIN_DOTNET_MAJOR_VERSION)
             {
-                if (version.get(0) >= MIN_DOTNET_MAJOR_VERSION)
-                {
-                    latest_file_version = version;
-                    latest_file         = entry;
-                    found               = true;
-                }
+                candidates.push_back({version, entry.path().string()});
             }
         }
     }
 
-    if (found)
-    {
-        snprintf(s_DotNetVersion, sizeof(s_DotNetVersion), "%d.%d.%d", latest_file_version.get(0), latest_file_version.get(1), latest_file_version.get(2));
-    }
+    std::ranges::stable_sort(candidates, [](const HostFxrCandidate& a, const HostFxrCandidate& b) {
+        return a.version > b.version;
+    });
 
-    return latest_file.string();
+    return candidates;
 }
 
-bool LoadHostFxr()
+bool LoadHostFxr(const std::string& path)
 {
-    std::string path = FindDotnetRuntime();
-
-    if (path.empty())
-    {
-        auto str = StringJoin(s_vecSearchPaths, "\n");
-
-        if (s_highestVersionFound.get(0) == 0)
-        {
-            FatalError("Failed to find dotnet runtime library in the following path: \n%s\n"
-                       "Make sure you have dotnet installed. If you are running steamrt3 without a docker, please copy your dotnet runtime to game/sharp/runtime.",
-                       str.c_str());
-        }
-        else
-        {
-            char found_version_str[32];
-            snprintf(found_version_str, sizeof(found_version_str), "%d.%d.%d",
-                     s_highestVersionFound.get(0), s_highestVersionFound.get(1), s_highestVersionFound.get(2));
-
-            FatalError("A .NET runtime was found, but the version is too old.\n"
-                       "Required major version: %d or newer.\n"
-                       "Highest version found: %s\n"
-                       "Please install .NET %d or a newer runtime.",
-                       MIN_DOTNET_MAJOR_VERSION,
-                       found_version_str,
-                       MIN_DOTNET_MAJOR_VERSION);
-        }
-        return false;
-    }
-
     void* lib = load_library(path.c_str());
     if (lib == nullptr)
     {
@@ -273,6 +242,82 @@ bool LoadHostFxr()
 
     return (s_HostFxrUtils.Init != nullptr && s_HostFxrUtils.GetDelegate != nullptr && s_HostFxrUtils.GetProperty != nullptr
             && s_HostFxrUtils.SetProperty != nullptr && s_HostFxrUtils.Close != nullptr);
+}
+
+static hostfxr_handle InitHostFxr(const char_t* config_path)
+{
+    const auto candidates = FindDotnetRuntime();
+
+    if (candidates.empty())
+    {
+        auto str = StringJoin(s_vecSearchPaths, "\n");
+
+        if (s_highestVersionFound.get(0) == 0)
+        {
+            FatalError("Failed to find dotnet runtime library in the following path: \n%s\n"
+                       "Make sure you have dotnet installed. If you are running steamrt3 without a docker, please copy your dotnet runtime to game/sharp/runtime.",
+                       str.c_str());
+        }
+        else
+        {
+            char found_version_str[32];
+            snprintf(found_version_str, sizeof(found_version_str), "%d.%d.%d",
+                     s_highestVersionFound.get(0), s_highestVersionFound.get(1), s_highestVersionFound.get(2));
+
+            FatalError("A .NET runtime was found, but the version is too old.\n"
+                       "Highest version found: %s\n"
+                       "Please install the .NET %d runtime.",
+                       found_version_str,
+                       MIN_DOTNET_MAJOR_VERSION);
+        }
+        return nullptr;
+    }
+
+    std::string attempts;
+
+    for (const auto& candidate : candidates)
+    {
+        if (!LoadHostFxr(candidate.path))
+        {
+            assert(false && "Failure: LoadHostFxr()");
+        }
+
+        hostfxr_handle cxt = nullptr;
+        const int      rc  = s_HostFxrUtils.Init(config_path, nullptr, &cxt);
+        if (rc >= 0 && cxt != nullptr)
+        {
+            return cxt;
+        }
+
+        if (cxt != nullptr)
+        {
+            s_HostFxrUtils.Close(cxt);
+        }
+
+        char code[16];
+        snprintf(code, sizeof(code), "%#x", static_cast<unsigned int>(rc));
+        attempts += "  " + candidate.path + " -> " + code + "\n";
+    }
+
+    FatalError("Failed to initialize the .NET runtime.\n"
+               "Tried:\n%s"
+               "ModSharp requires the .NET %d runtime, a newer major version alone is not enough.",
+               attempts.c_str(),
+               MIN_DOTNET_MAJOR_VERSION);
+    return nullptr;
+}
+
+static void UpdateDotNetVersion(hostfxr_handle context)
+{
+    const char_t* fxDepsFile = nullptr;
+    const int     rc         = s_HostFxrUtils.GetProperty(context, STR("FX_DEPS_FILE"), &fxDepsFile);
+    if (rc != 0 || fxDepsFile == nullptr)
+    {
+        return;
+    }
+
+    const auto version = std::filesystem::path(fxDepsFile).parent_path().filename().string();
+    snprintf(s_DotNetVersion, sizeof(s_DotNetVersion), "%s", version.c_str());
 }
 
 #ifndef PLATFORM_WINDOWS
@@ -533,15 +578,15 @@ bool PreloadAndRebindCoreClr(hostfxr_handle context)
 load_assembly_and_get_function_pointer_fn get_dotnet_load_assembly(const char_t* config_path, const char_t* base_dir)
 {
     // Load .NET Core
-    void*          result = nullptr;
-    hostfxr_handle cxt    = nullptr;
-    int            rc     = s_HostFxrUtils.Init(config_path, nullptr, &cxt);
-    if (rc < 0 || cxt == nullptr)
+    void* result = nullptr;
+    auto* cxt    = InitHostFxr(config_path);
+    if (cxt == nullptr)
     {
-        std::cerr << "Init failed: " << std::hex << std::showbase << rc << std::endl;
-        s_HostFxrUtils.Close(cxt);
         return nullptr;
     }
+
+    UpdateDotNetVersion(cxt);
+    std::cout << ".NET runtime version = " << s_DotNetVersion << std::endl;
 
     s_HostFxrUtils.SetProperty(cxt, STR("APP_CONTEXT_BASE_DIRECTORY"), base_dir);
 
@@ -557,7 +602,7 @@ load_assembly_and_get_function_pointer_fn get_dotnet_load_assembly(const char_t*
 #endif
 
     // Get the load assembly function pointer
-    rc = s_HostFxrUtils.GetDelegate(
+    const int rc = s_HostFxrUtils.GetDelegate(
         cxt,
         hdt_load_assembly_and_get_function_pointer,
         &result);
@@ -736,11 +781,6 @@ bool coreclr::Init(const char* baseDir)
 
     dir /= "core";
 
-    if (!LoadHostFxr())
-    {
-        assert(false && "Failure: LoadHostFxr()");
-    }
-
     if (!std::filesystem::exists(dir))
     {
         assert(false && "Failure: directory not found.");
@@ -750,7 +790,6 @@ bool coreclr::Init(const char* baseDir)
     const auto str = abs.string();
 
     std::cout << "AppContext.BaseDirectory = " << str << std::endl;
-    std::cout << ".NET runtime version = " << GetDotNetVersion() << std::endl;
 
     load_assembly_and_get_function_pointer = get_dotnet_load_assembly(STR("../../sharp/core/Sharp.Core.runtimeconfig.json"),
 #ifdef PLATFORM_WINDOWS
