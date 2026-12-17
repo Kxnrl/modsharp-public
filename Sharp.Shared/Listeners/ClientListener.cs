@@ -43,6 +43,11 @@ public interface IClientListener
     bool OnClientPreAdminCheck(IGameClient client)
         => false;
 
+    /// <summary>
+    ///     This session always gets a pair of <see cref="OnClientDisconnecting" /> and <see cref="OnClientDisconnected" />
+    ///     when it disconnects, even if it has not finished joining (signon 2)
+    /// </summary>
+    /// <remarks>Two pairs in a row are possible when the engine forces the client to reconnect</remarks>
     void OnClientConnected(IGameClient client)
     {
     }

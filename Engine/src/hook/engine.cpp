@@ -56,6 +56,9 @@ void BanSteamIdInternal(uint64_t steamId, int32_t reason)
     s_bBannedSteamIds[steamId] = reason;
 }
 
+extern bool IsClientConnectedForwarded(PlayerSlot_t slot);
+extern void ClearClientConnectedForwarded(PlayerSlot_t slot);
+
 #define ENGINE_HOOK_ASSERT
 // #define CONNECT_HOOK_ASSERT
 
@@ -100,15 +103,9 @@ BeginMemberHookScope(CNetworkGameServer)
              "time", Plat_FloatTime());
 #endif
 
-        // Active以下就不会发送事件
-        // 引擎会在 Loading 阶段强制 SIGNONSTATE_CHANGELEVEL 的玩家断线重连
-        // 所以这里的解决方案就是
-        // 手动判断符合条件的数据然后手动调用Disconnect
+        const auto bGameClientDisconnect = pClient->GetControllerEntityIndex() && pClient->GetSignonState() >= CServerSideClient::SIGNONSTATE_NEW && pServer->GetState() >= CNetworkGameServer::Active;
 
-        // Edit [23/12/19]
-        // 貌似现在换图已经不会在换图时为 ss_Dead 了
-
-        if (pClient->GetControllerEntityIndex() && pClient->GetSignonState() < CServerSideClient::SIGNONSTATE_CHANGELEVEL && pClient->GetSignonState() >= CServerSideClient::SIGNONSTATE_NEW && pServer->GetState() < CNetworkGameServer::Active)
+        if (!bGameClientDisconnect && IsClientConnectedForwarded(pClient->GetSlot()))
         {
             FLOG("%12s: %s<%llu>(%d.%d)\n"
                  "%12s: %d\n"
@@ -119,6 +116,7 @@ BeginMemberHookScope(CNetworkGameServer)
 
             forwards::OnClientDisconnecting->Invoke(pClient, static_cast<int32_t>(eReason));
             forwards::OnClientDisconnected->Invoke(pClient, static_cast<int32_t>(eReason));
+            ClearClientConnectedForwarded(pClient->GetSlot());
 
             // 这条路径不走游戏的 ClientDisconnect, Hook_ClientDisconnect 里的复位不会执行
             CCSPlayerController::ResetClanTagForSlot(pClient->GetSlot());

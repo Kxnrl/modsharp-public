@@ -67,8 +67,29 @@ static CConVarBaseData* ms_fix_voice_chat        = nullptr;
 static CConVarBaseData* ms_voice_lag_should_kick = nullptr;
 static uint64_t         s_RandomSeed;
 static uint64_t         s_PlayerSeed[CS_MAX_PLAYERS];
+static bool             s_bClientConnectedForwarded[CS_MAX_PLAYERS];
 
 extern void BanSteamIdInternal(uint64_t steamId, int32_t reason);
+
+bool IsClientConnectedForwarded(const PlayerSlot_t slot)
+{
+    return s_bClientConnectedForwarded[slot];
+}
+
+void ClearClientConnectedForwarded(const PlayerSlot_t slot)
+{
+    s_bClientConnectedForwarded[slot] = false;
+}
+
+static bool ForwardClientConnected(CServerSideClient* pClient)
+{
+    const auto slot = pClient->GetSlot();
+
+    s_bClientConnectedForwarded[slot] = true;
+    forwards::OnClientConnected->Invoke(pClient);
+
+    return s_bClientConnectedForwarded[slot];
+}
 
 BeginMemberHookScope(CSource2GameClients)
 {
@@ -127,7 +148,9 @@ BeginMemberHookScope(CSource2GameClients)
         if (allow)
         {
             g_pHookManager->Call_ClientConnect(HookType_Post, slot, pszName, steamId, bFakeClient);
-            forwards::OnClientConnected->Invoke(pClient);
+
+            if (!ForwardClientConnected(pClient))
+                return false;
         }
         else
         {
@@ -141,6 +164,12 @@ BeginMemberHookScope(CSource2GameClients)
     {
         const auto pClient = sv->GetClient(slot);
         AssertPtr(pClient);
+
+        if (IsClientConnectedForwarded(slot))
+        {
+            FERROR("Slot %d is still marked as connected on a new connection, the previous session missed its disconnect forwards", slot);
+            ClearClientConnectedForwarded(slot);
+        }
 
 #ifdef CLIENT_HOOK_ASSERT
         LOG("%10s: 0x%p\n"
@@ -167,7 +196,7 @@ BeginMemberHookScope(CSource2GameClients)
             g_pHookManager->Call_ClientConnect(HookType_Post, slot, pszName, steamId, bFakeClient);
 
         if (bFakeClient)
-            forwards::OnClientConnected->Invoke(pClient);
+            ForwardClientConnected(pClient);
     }
 
     DeclareMemberDetourHook(Disconnect, void, (IServerGameClient * pServerGameClient, PlayerSlot_t slot, IServerGameClient::ENetworkDisconnectionReason eReason, const char* pszName, SteamId_t steamId, const char* pszNetworkId))
@@ -194,6 +223,7 @@ BeginMemberHookScope(CSource2GameClients)
         g_pHookManager->Call_ClientDisconnect(HookType_Post, slot, eReason, pszName, steamId);
 
         forwards::OnClientDisconnected->Invoke(pClient, eReason);
+        ClearClientConnectedForwarded(slot);
     }
 
     DeclareMemberDetourHook(FullyConnected, void, (IServerGameClient * pServerGameClient, PlayerSlot_t slot))
