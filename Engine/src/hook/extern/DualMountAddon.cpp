@@ -28,6 +28,8 @@
 #include "steamworks.h"
 #include "strtool.h"
 
+#include "CoreCLR/RuntimeProtobufMessage.h"
+
 #include "cstrike/interface/IFileSystem.h"
 #include "cstrike/interface/INetChannel.h"
 #include "cstrike/interface/INetwork.h"
@@ -191,15 +193,18 @@ BeginStaticHookScope(HostStateRequest)
 
 BeginMemberHookScope(INetChannel)
 {
-    DeclareMemberDetourHook(SendNetMessage, bool, (INetChannel * pNetChannel, CNetMessagePB<CNETMsg_SignonState> * pData, int a4))
+    DeclareMemberDetourHook(SendNetMessage, bool, (INetChannel * pNetChannel, CNetMessage * pMessage, int a4))
     {
         if (s_bBypassNetMessageHook)
-            return SendNetMessage(pNetChannel, pData, a4);
+            return SendNetMessage(pNetChannel, pMessage, a4);
 
-        const auto pInfo = pData->GetNetMessage();
+        const auto pInfo = pMessage->GetNetMessage();
 
-        if (pInfo->m_MessageId != NET_MESSAGE_ID_SIGNON || !s_bReconnectionRequired)
-            return SendNetMessage(pNetChannel, pData, a4);
+        if (pInfo->m_MessageId != NET_MESSAGE_ID_SIGNON || !s_bReconnectionRequired
+            || dynamic_cast<CSharpNetworkDataWrapper*>(pMessage) != nullptr)
+            return SendNetMessage(pNetChannel, pMessage, a4);
+
+        const auto pData = pMessage->ToPB<CNETMsg_SignonState>();
 
 #ifdef DUAL_ADDON_ASSERT
         LOG("SignonState State=%d Addons=[%s]", pData->signon_state(), pData->addons().c_str());
