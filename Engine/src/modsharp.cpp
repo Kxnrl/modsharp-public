@@ -68,6 +68,7 @@ unsigned int g_nMainThreadId;
 #    include <filesystem>
 #    include <format>
 #    include <fstream>
+#    include <span>
 
 static void DumpVTableCount()
 {
@@ -123,6 +124,37 @@ static void DumpVTableCount()
         "CSource2Server",
         "CSource2GameClients",
         "CSource2GameEntities",
+        "CBaseModelEntity",
+        "CBasePlayerPawn",
+        "CCSPlayerPawnBase",
+        "CBasePlayerController",
+        "CEconEntity",
+        "CBasePlayerWeapon",
+        "CCSWeaponBase",
+        "CCSWeaponBaseGun",
+        "CPlayer_ItemServices",
+        "CPlayer_WeaponServices",
+        "CPlayer_MovementServices",
+        "CEconItemView",
+        "CGameEventManager",
+        "CGameEvent",
+        "CBaseGameSystemFactory",
+        "CTraceFilter",
+        "CTraceFilterKnifeIgnoreTeammates",
+        "CRecipientFilter",
+        "CTakeDamageInfo",
+        "CEntityIOOutput",
+        "IEntityListener",
+        "IGameEventListener2",
+        "CBaseCombatCharacter",
+        "CPlayer_MovementServices_Humanoid",
+        "CPlayer_CameraServices",
+        "CCollisionProperty",
+        "CGlowProperty",
+        "CAttributeContainer",
+        "VPhysicsCollisionAttribute_t",
+        "CSPerRoundStats_t",
+        "CSMatchStats_t",
     };
 
     constexpr std::array engine_vtables = {
@@ -132,6 +164,14 @@ static void DumpVTableCount()
         "CNetworkServerService",
         "CNetworkStringTable",
         "CNetworkStringTableContainer",
+        "CServerSideClientBase",
+        "CNetworkGameServerBase",
+        "CBaseSpawnGroup",
+        "CNetworkServerSpawnGroup",
+        "CGameEventSystem",
+        "CGameResourceService",
+        "CNetworkStringDict",
+        "CEntityResourceManifest",
     };
 
     constexpr std::array tier0_vtables = {
@@ -143,6 +183,7 @@ static void DumpVTableCount()
     constexpr std::array vscript_vtables = {
         "IScriptVM",
         "IScriptManager",
+        "CLuaVM",
     };
 
     constexpr std::array resource_vtables = {
@@ -158,58 +199,60 @@ static void DumpVTableCount()
         "CSoundEventManager",
     };
 
+    constexpr std::array network_vtables = {
+        "CNetworkSystem",
+        "CNetworkMessages",
+        "CNetChan",
+        "CNetMessage",
+    };
+
+    constexpr std::array filesystem_vtables = {
+        "CFileSystem_Stdio",
+    };
+
+    constexpr std::array schemasystem_vtables = {
+        "CSchemaSystem",
+        "CSchemaSystemTypeScope",
+    };
+
+    constexpr std::array matchmaking_vtables = {
+        "GameTypes",
+    };
+
+    struct VTableGroup
+    {
+        const char*                  section;
+        CModule*                     owner;
+        std::span<const char* const> names;
+    };
+
+    const VTableGroup groups[] = {
+        {"server.dll",           modules::server,      server_vtables      },
+        {"engine2.dll",          modules::engine,      engine_vtables      },
+        {"tier0.dll",            modules::tier0,       tier0_vtables       },
+        {"vscript.dll",          modules::vscript,     vscript_vtables     },
+        {"resourcesystem.dll",   modules::resource,    resource_vtables    },
+        {"vphysics2.dll",        modules::vphysics2,   vphysics_vtables    },
+        {"soundsystem.dll",      modules::sound,       soundsystem_vtables },
+        {"networksystem.dll",    modules::network,     network_vtables     },
+        {"filesystem_stdio.dll", modules::filesystem,  filesystem_vtables  },
+        {"schemasystem.dll",     modules::schemas,     schemasystem_vtables},
+        {"matchmaking.dll",      modules::matchmaking, matchmaking_vtables },
+    };
+
     if (!std::filesystem::exists(data_path))
         std::filesystem::create_directory(data_path);
 
     std::ofstream file(std::format("{}/vtable_{}.ini", data_path, patch_version));
-    file << "[server.dll]" << '\n';
-    for (const auto& server_vtable : server_vtables)
+    for (const auto& group : groups)
     {
-        file << std::format("{}={}", server_vtable, modules::server->GetVFunctionsFromVTable(server_vtable).size()) << '\n';
+        file << std::format("[{}]", group.section) << '\n';
+        for (const auto* name : group.names)
+        {
+            file << std::format("{}={}", name, group.owner->GetVFunctionsFromVTable(name).size()) << '\n';
+        }
+        file << '\n';
     }
-    file << '\n';
-
-    file << "[engine2.dll]" << '\n';
-    for (const auto& engine_vtable : engine_vtables)
-    {
-        file << std::format("{}={}", engine_vtable, modules::engine->GetVFunctionsFromVTable(engine_vtable).size()) << '\n';
-    }
-    file << '\n';
-
-    file << "[tier0.dll]" << '\n';
-    for (const auto& tier0_vtable : tier0_vtables)
-    {
-        file << std::format("{}={}", tier0_vtable, modules::tier0->GetVFunctionsFromVTable(tier0_vtable).size()) << '\n';
-    }
-    file << '\n';
-
-    file << "[vscript.dll]" << '\n';
-    for (const auto& vscript_vtable : vscript_vtables)
-    {
-        file << std::format("{}={}", vscript_vtable, modules::vscript->GetVFunctionsFromVTable(vscript_vtable).size()) << '\n';
-    }
-    file << '\n';
-
-    file << "[resourcesystem.dll]" << '\n';
-    for (const auto& resource_vtable : resource_vtables)
-    {
-        file << std::format("{}={}", resource_vtable, modules::resource->GetVFunctionsFromVTable(resource_vtable).size()) << '\n';
-    }
-    file << '\n';
-
-    file << "[vphysics2.dll]" << '\n';
-    for (const auto& vphysics_vtable : vphysics_vtables)
-    {
-        file << std::format("{}={}", vphysics_vtable, modules::vphysics2->GetVFunctionsFromVTable(vphysics_vtable).size()) << '\n';
-    }
-    file << '\n';
-
-    file << "[soundsystem.dll]" << '\n';
-    for (const auto& soundsystem_vtable : soundsystem_vtables)
-    {
-        file << std::format("{}={}", soundsystem_vtable, modules::sound->GetVFunctionsFromVTable(soundsystem_vtable).size()) << '\n';
-    }
-    file << '\n';
 }
 #endif
 
