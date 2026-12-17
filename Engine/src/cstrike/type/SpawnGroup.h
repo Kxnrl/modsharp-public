@@ -35,6 +35,13 @@ enum ResourceManifestLoadPriority_t
 
     RESOURCE_MANIFEST_LOAD_PRIORITY_COUNT,
 };
+
+enum ESpawnGroupUnloadOption
+{
+    kSGUO_None = 0,
+    kSGUO_SaveEntities,
+    kSGUO_MergedIntoOwner,
+};
 #define MAX_SPAWN_GROUP_WORLD_NAME_LENGTH 4096
 
 class IWorld

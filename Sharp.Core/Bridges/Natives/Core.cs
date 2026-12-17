@@ -76,7 +76,9 @@ public static unsafe partial class Core
 
     public static partial void RejectConnection(uint hNetInfo, NetworkDisconnectionReason reason);
 
-    public static partial void LoadSpawnGroup(string worldName, Matrix3x4* worldOffset, bool blockUntilLoaded);
+    public static partial uint LoadSpawnGroup(string worldName, Matrix3x4* worldOffset, bool blockUntilLoaded);
+
+    public static partial void UnloadSpawnGroup(uint spawnGroup);
 
     public static partial uint MakeStringToken(string str);
 }
