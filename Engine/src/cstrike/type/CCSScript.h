@@ -25,6 +25,7 @@
 #include "cstrike/cstrike.h"
 #include "cstrike/type/CUtlAutoList.h"
 #include "cstrike/type/CUtlHashTable.h"
+#include "cstrike/type/CUtlLeanVector.h"
 #include "cstrike/type/CUtlSymbolLarge.h"
 #include "cstrike/type/CUtlVector.h"
 
@@ -161,6 +162,29 @@ static_assert(sizeof(CCSBaseScript::m_hContext) == 8);
 // 0x20 bytes total — matches the seven 0x20-strided init blocks in the ctor.
 static_assert(sizeof(CCSBaseScript::m_mapClassTemplates) == 0x20);
 static_assert(sizeof(CCSBaseScript::m_mapEntityWrappers) == 0x20);
+
+// One callback queued with Instance.QueueAfterThinks.
+struct AfterThinksEntry
+{
+    CCSBaseScript*            m_pScript;
+    v8::Global<v8::Function>* m_pCallback;
+};
+static_assert(sizeof(AfterThinksEntry) == 0x10);
+
+// Game system "CCSScriptSystem". A ring buffer starts at 0x48: it wraps at the allocated
+// capacity, head and tail are both inclusive, and both are -1 when it is empty.
+struct CCSScriptSystem
+{
+    CCSScriptSystem() = delete;
+
+    uint8_t                          m_Pad_000[72];      // 0x00
+    CUtlLeanVector<AfterThinksEntry> m_vecAfterThinks;   // 0x48
+    int32_t                          m_nAfterThinksHead; // 0x58
+    int32_t                          m_nAfterThinksTail; // 0x5C
+};
+static_assert(offsetof(CCSScriptSystem, m_vecAfterThinks) == 0x48);
+static_assert(offsetof(CCSScriptSystem, m_nAfterThinksHead) == 0x58);
+static_assert(offsetof(CCSScriptSystem, m_nAfterThinksTail) == 0x5C);
 
 // m_AutoListNode itself is kept because the engine's layout depends on it, but the
 // iteration helpers and the global list pointer are not wired up to anything: nothing

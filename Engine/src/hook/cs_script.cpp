@@ -515,7 +515,7 @@ void RegisterManagedScriptMethod(const char* className, const char* methodName, 
     const auto mth = InternGlobalSymbol(methodName);
     if (!cls || !mth) [[unlikely]]
     {
-        WARN("cs_script: failed to intern managed method '%s.%s'", className, methodName);
+        FERROR("cs_script: failed to intern managed method '%s.%s'", className, methodName);
         return;
     }
 
@@ -589,7 +589,7 @@ static void InjectAllMethods(CCSBaseScript* ctx)
             lastTpl   = LookupClassTemplate(ctx, entry.class_name);
             if (lastTpl.IsEmpty())
             {
-                WARN("cs_script: class '%s' not found, skipping methods", entry.class_name);
+                FERROR("cs_script: class '%s' not found, skipping methods", entry.class_name);
                 continue;
             }
         }
@@ -609,7 +609,7 @@ static void InjectAllMethods(CCSBaseScript* ctx)
         auto tpl = LookupClassTemplate(ctx, slot.cls.Get());
         if (tpl.IsEmpty())
         {
-            WARN("cs_script: class '%s' not found for managed method '%s', skipping", slot.cls.Get(), slot.method.Get());
+            FERROR("cs_script: class '%s' not found for managed method '%s', skipping", slot.cls.Get(), slot.method.Get());
             continue;
         }
 
@@ -704,6 +704,66 @@ BeginMemberHookScope(CCSScript)
     }
 }
 
+static bool             s_bFreeLeakedGlobals = false;
+static CCSScriptSystem* s_pScriptSystem      = nullptr;
+
+static int32_t CountAfterThinks(const CCSScriptSystem* system, const CCSBaseScript* script)
+{
+    if (system->m_nAfterThinksHead == -1)
+        return 0;
+
+    const auto*   entries = system->m_vecAfterThinks.Base();
+    const int32_t last    = system->m_vecAfterThinks.NumAllocated() - 1;
+
+    int32_t count = 0;
+
+    for (int32_t i = system->m_nAfterThinksHead;; i = i == last ? 0 : i + 1)
+    {
+        if (entries[i].m_pScript == script)
+            ++count;
+
+        if (i == system->m_nAfterThinksTail)
+            return count;
+    }
+}
+
+static void DropAfterThinks(CCSScriptSystem* system, const CCSBaseScript* script)
+{
+    if (system->m_nAfterThinksHead == -1)
+        return;
+
+    auto*         entries = system->m_vecAfterThinks.Base();
+    const int32_t last    = system->m_vecAfterThinks.NumAllocated() - 1;
+    const auto    next    = [last](int32_t i) { return i == last ? 0 : i + 1; };
+
+    int32_t write = system->m_nAfterThinksHead;
+    int32_t tail  = -1;
+
+    for (int32_t read = system->m_nAfterThinksHead;; read = next(read))
+    {
+        const auto entry = entries[read];
+
+        if (entry.m_pScript == script)
+        {
+            entry.m_pCallback->Reset();
+            g_pMemAlloc->Free(entry.m_pCallback);
+        }
+        else
+        {
+            entries[write] = entry;
+            tail           = write;
+            write          = next(write);
+        }
+
+        if (read == system->m_nAfterThinksTail)
+            break;
+    }
+
+    if (tail == -1)
+        system->m_nAfterThinksHead = -1;
+    system->m_nAfterThinksTail = tail;
+}
+
 BeginMemberHookScope(CCSBaseScript)
 {
     DeclareMemberDetourHook(Destructor, void, (CCSBaseScript * script))
@@ -718,10 +778,15 @@ BeginMemberHookScope(CCSBaseScript)
             }
         };
 
-        collect(script->m_mapEnums);
-        collect(script->m_mapEntityWrappers);
-        collect(script->m_mapObjectWrappers);
-        collect(script->m_mapPrecacheWrappers);
+        if (s_bFreeLeakedGlobals)
+        {
+            collect(script->m_mapEnums);
+            collect(script->m_mapEntityWrappers);
+            collect(script->m_mapObjectWrappers);
+            collect(script->m_mapPrecacheWrappers);
+        }
+
+        const int32_t queued = s_pScriptSystem ? CountAfterThinks(s_pScriptSystem, script) : 0;
 
         Destructor(script);
 
@@ -729,6 +794,18 @@ BeginMemberHookScope(CCSBaseScript)
         {
             global->Reset();
             g_pMemAlloc->Free(global);
+        }
+
+        if (s_pScriptSystem)
+        {
+            static bool s_bWarned = false;
+            if (!s_bWarned && queued != 0 && CountAfterThinks(s_pScriptSystem, script) == 0)
+            {
+                s_bWarned = true;
+                WARN("cs_script: the engine now drops QueueAfterThinks callbacks of destroyed scripts itself, this cleanup can be removed");
+            }
+
+            DropAfterThinks(s_pScriptSystem, script);
         }
     }
 }
@@ -914,23 +991,23 @@ static bool CheckBaseScriptDestructorShape(const CModule::FunctionEntry* range, 
 
     if (this_reg == ZYDIS_REGISTER_NONE)
     {
-        WARN("cs_script: CCSBaseScript destructor never copies 'this' out of the argument register");
+        FERROR("cs_script: CCSBaseScript destructor never copies 'this' out of the argument register");
         return false;
     }
 
     std::ranges::sort(cleanup_disps);
     if (cleanup_disps != std::vector<int64_t>{0x50, 0x70, 0xB0})
     {
-        WARN("cs_script: CCSBaseScript destructor hands %zu tables to cleanup helpers, expected exactly +0x50 / +0x70 / +0xB0",
-             cleanup_disps.size());
+        FERROR("cs_script: CCSBaseScript destructor hands %zu tables to cleanup helpers, expected exactly +0x50 / +0x70 / +0xB0",
+               cleanup_disps.size());
         return false;
     }
 
     if (dispose_calls != 1 || !dispose_context)
     {
-        WARN("cs_script: CCSBaseScript destructor calls DisposeGlobal %d time(s) (context at +0x28: %s), expected once on the context",
-             dispose_calls,
-             dispose_context ? "yes" : "no");
+        FERROR("cs_script: CCSBaseScript destructor calls DisposeGlobal %d time(s) (context at +0x28: %s), expected once on the context",
+               dispose_calls,
+               dispose_context ? "yes" : "no");
         return false;
     }
 
@@ -938,7 +1015,7 @@ static bool CheckBaseScriptDestructorShape(const CModule::FunctionEntry* range, 
     {
         if (std::ranges::find(field_disps, disp) == field_disps.end())
         {
-            WARN("cs_script: CCSBaseScript destructor never touches +0x%llx, the leaked tables have moved", static_cast<uint64_t>(disp));
+            FERROR("cs_script: CCSBaseScript destructor never touches +0x%llx, the leaked tables have moved", static_cast<uint64_t>(disp));
             return false;
         }
     }
@@ -946,7 +1023,7 @@ static bool CheckBaseScriptDestructorShape(const CModule::FunctionEntry* range, 
     return true;
 }
 
-static CAddress GetBaseScriptDestructorAddress()
+static const CModule::FunctionEntry* FindBaseScriptDestructor()
 {
     const auto svr_mod = modules::server;
 
@@ -973,28 +1050,137 @@ static CAddress GetBaseScriptDestructorAddress()
 
     if (functions.size() != 2)
     {
-        WARN("cs_script: %zu functions reference the CCSBaseScript vtables, expected only the constructor and destructor", functions.size());
-        return {};
+        FERROR("cs_script: %zu functions reference the CCSBaseScript vtables, expected only the constructor and destructor", functions.size());
+        return nullptr;
     }
 
-    const auto context_new    = reinterpret_cast<uintptr_t>(&v8::Context::New);
-    const auto dispose_global = reinterpret_cast<uintptr_t>(&v8::api_internal::DisposeGlobal);
+    const auto context_new = reinterpret_cast<uintptr_t>(&v8::Context::New);
 
     const bool first_creates  = CallsFunction(functions[0], context_new);
     const bool second_creates = CallsFunction(functions[1], context_new);
     if (first_creates == second_creates)
     {
-        WARN("cs_script: cannot tell the CCSBaseScript destructor from the constructor by v8::Context::New");
-        return {};
+        FERROR("cs_script: cannot tell the CCSBaseScript destructor from the constructor by v8::Context::New");
+        return nullptr;
     }
 
     const auto* destructor = first_creates ? functions[1] : functions[0];
-    if (!CheckBaseScriptDestructorShape(destructor, dispose_global))
-        return {};
 
     FLOG("Found CCSBaseScript destructor at server+%llx", static_cast<uint64_t>(destructor->start - svr_mod->Base()));
 
-    return destructor->start;
+    return destructor;
+}
+
+static bool CheckAfterThinksShape(uintptr_t start, uintptr_t end)
+{
+#ifdef PLATFORM_WINDOWS
+    constexpr auto kSecondArgReg = ZYDIS_REGISTER_RDX;
+#else
+    constexpr auto kSecondArgReg = ZYDIS_REGISTER_RSI;
+#endif
+
+    ZydisRegister        this_reg  = ZYDIS_REGISTER_NONE;
+    ZydisRegister        index_reg = ZYDIS_REGISTER_NONE;
+    int64_t              scale     = 0;
+    int64_t              size_arg  = 0;
+    std::vector<int64_t> field_disps{};
+    std::vector<int64_t> entry_sizes{};
+    std::vector<int64_t> freed_sizes{};
+
+    const auto add_unique = [](std::vector<int64_t>& list, int64_t value) {
+        if (std::ranges::find(list, value) == list.end())
+            list.emplace_back(value);
+    };
+
+    ZydisUtility::ScanInstructions(start, end, [&](uintptr_t, const ZydisDecodedInstruction& instr, const ZydisDecodedOperand* operands) {
+        if (instr.mnemonic == ZYDIS_MNEMONIC_CALL)
+        {
+            if (size_arg != 0)
+                freed_sizes.emplace_back(size_arg);
+
+            size_arg  = 0;
+            index_reg = ZYDIS_REGISTER_NONE;
+            return false;
+        }
+
+        if (this_reg == ZYDIS_REGISTER_NONE)
+        {
+            if (instr.mnemonic == ZYDIS_MNEMONIC_MOV
+                && operands[0].type == ZYDIS_OPERAND_TYPE_REGISTER && operands[0].size == 64
+                && operands[1].type == ZYDIS_OPERAND_TYPE_REGISTER && operands[1].reg.value == address_scan::kThisReg
+                && address_scan::IsObjectBase(operands[0].reg.value))
+                this_reg = operands[0].reg.value;
+
+            return false;
+        }
+
+        for (uint8_t i = 0; i < instr.operand_count_visible; ++i)
+        {
+            const auto& op = operands[i];
+
+            if (address_scan::IsFieldMem(op, this_reg))
+                add_unique(field_disps, op.mem.disp.value);
+
+            if (index_reg == ZYDIS_REGISTER_NONE || op.type != ZYDIS_OPERAND_TYPE_MEMORY || instr.mnemonic == ZYDIS_MNEMONIC_LEA)
+                continue;
+
+            if (op.mem.index == index_reg)
+                add_unique(entry_sizes, scale * op.mem.scale);
+            else if (op.mem.base == index_reg)
+                add_unique(entry_sizes, scale);
+        }
+
+        if (instr.operand_count_visible < 2
+            || operands[0].type != ZYDIS_OPERAND_TYPE_REGISTER
+            || (operands[0].actions & ZYDIS_OPERAND_ACTION_MASK_WRITE) == 0)
+            return false;
+
+        const auto  dst = ZydisUtility::GetBaseRegister(operands[0].reg.value);
+        const auto& src = operands[1];
+
+        if (dst == kSecondArgReg)
+            size_arg = instr.mnemonic == ZYDIS_MNEMONIC_MOV && src.type == ZYDIS_OPERAND_TYPE_IMMEDIATE ? src.imm.value.s : 0;
+
+        if (instr.mnemonic == ZYDIS_MNEMONIC_MOVSXD)
+        {
+            index_reg = dst;
+            scale     = 1;
+        }
+        else if (dst == index_reg)
+        {
+            if (instr.mnemonic == ZYDIS_MNEMONIC_ADD && src.type == ZYDIS_OPERAND_TYPE_REGISTER && src.reg.value == index_reg)
+                scale *= 2;
+            else if (instr.mnemonic == ZYDIS_MNEMONIC_SHL && src.type == ZYDIS_OPERAND_TYPE_IMMEDIATE)
+                scale <<= src.imm.value.u;
+            else
+                index_reg = ZYDIS_REGISTER_NONE;
+        }
+
+        return false;
+    });
+
+    std::ranges::sort(field_disps);
+    return field_disps == std::vector<int64_t>{0x4C, 0x50, 0x58, 0x5C}
+           && entry_sizes == std::vector<int64_t>{sizeof(AfterThinksEntry)}
+           && freed_sizes == std::vector<int64_t>{sizeof(v8::Global<v8::Function>)};
+}
+
+extern void* FindGameSystemByName(const char* name);
+
+static CCSScriptSystem* FindScriptSystem()
+{
+    const auto consumer = modules::server->FindFunctionFromStringRef("QueuePostEntityThinks");
+    if (!consumer.IsValid())
+        return nullptr;
+
+    const auto* range = modules::server->GetFunctionRange(consumer);
+    if (!range || !CheckAfterThinksShape(range->start, range->end))
+    {
+        FERROR("cs_script: the QueueAfterThinks consumer does not match the known queue layout");
+        return nullptr;
+    }
+
+    return static_cast<CCSScriptSystem*>(FindGameSystemByName("CCSScriptSystem"));
 }
 
 void InstallCSScriptHooks()
@@ -1042,15 +1228,24 @@ void InstallCSScriptHooks()
     if (std::uintptr_t resolve_delays; g_pGameData->GetAddress("CCSScript::ResolveDelays", resolve_delays))
         HOOK(CCSScript, ResolveDelays, {.address = reinterpret_cast<void*>(resolve_delays)});
 
-    if (const auto destructor = GetBaseScriptDestructorAddress(); destructor.IsValid())
-        HOOK(CCSBaseScript, Destructor, {.address = destructor});
-    else
-        WARN("cs_script: CCSBaseScript destructor patch not installed, script V8 globals are left to the engine");
+    if (const auto* destructor = FindBaseScriptDestructor())
+    {
+        s_bFreeLeakedGlobals = CheckBaseScriptDestructorShape(destructor, reinterpret_cast<uintptr_t>(&v8::api_internal::DisposeGlobal));
+        s_pScriptSystem      = FindScriptSystem();
+
+        if (s_bFreeLeakedGlobals || s_pScriptSystem)
+            HOOK(CCSBaseScript, Destructor, {.address = reinterpret_cast<void*>(destructor->start)});
+    }
+
+    if (!s_bFreeLeakedGlobals)
+        FERROR("cs_script: V8 globals of destroyed scripts are left to the engine");
+    if (!s_pScriptSystem)
+        FERROR("cs_script: QueueAfterThinks callbacks of destroyed scripts are left to the engine");
 
     auto address = GetInitV8ClassTemplatesAddress();
     if (!address.IsValid())
     {
-        WARN("Failed to find CCScript_EntityScript::InitV8ClassTemplates, skipping cs_script hook");
+        FERROR("Failed to find CCScript_EntityScript::InitV8ClassTemplates, skipping cs_script hook");
         return;
     }
 
