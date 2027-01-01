@@ -501,7 +501,13 @@ public interface IModSharp
     ///         With <paramref name="blockUntilLoaded" />, blocks the main thread until its resources are loaded.
     ///     </remarks>
     /// </summary>
-    void LoadSpawnGroup(string worldName, Matrix3x4 worldOffset, bool blockUntilLoaded);
+    /// <returns>Spawn group handle. A map that fails to load still returns one, and the engine drops that group itself.</returns>
+    uint LoadSpawnGroup(string worldName, Matrix3x4 worldOffset, bool blockUntilLoaded);
+
+    /// <summary>
+    ///     Unload spawn group
+    /// </summary>
+    void UnloadSpawnGroup(uint spawnGroup);
 
     /// <summary>
     ///     Find weapon VData by name
